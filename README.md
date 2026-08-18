@@ -147,10 +147,23 @@ reclaimed and applied exactly once on recovery.
 All settings are environment variables (see `.env.example` for the full
 list with defaults). A few worth knowing about:
 
-- `ASTRONOMA_ENV=dev` skips the Tailscale-bind check and defaults
-  `BIND_HOST` to `127.0.0.1`. Setting it to `prod` requires `tailscale` on
-  `PATH` and refuses to boot unless `BIND_HOST` matches `tailscale ip -4` —
-  a fail-closed guard against ever binding a non-tailnet interface.
+- `ASTRONOMA_ENV=dev` skips the bind guard entirely and defaults
+  `BIND_HOST` to `127.0.0.1`. Under `ASTRONOMA_ENV=prod`, `BIND_GUARD`
+  (default `host`) picks how exposure is enforced — every mode has a
+  refusal condition, none of them fall through to "just boot":
+  - `host` — bare metal: requires `tailscale` on `PATH` and refuses to
+    boot unless `BIND_HOST` matches `tailscale ip -4`.
+  - `container` — containerized (what `docker-compose.yml`'s `gateway`
+    service sets): there's no tailscale binary or tailnet interface
+    inside the container to check, so this mode binds `0.0.0.0` instead
+    and relies on the *host-side* compose port mapping
+    (`"${BIND_HOST}:8000:8000"`, bound to the tailnet IP) to actually
+    restrict exposure. It refuses to boot if the process isn't verifiably
+    inside a container (`/.dockerenv` or a docker/containerd marker in
+    `/proc/1/cgroup`), so it can't be used to accidentally weaken a
+    bare-metal deployment.
+  - `off` — no bind enforcement at all. Dev-only: refuses to boot if
+    `ASTRONOMA_ENV=prod`.
 - `RL_CAPACITY` / `RL_REFILL` control the per-principal token bucket
   (default: burst of 5, refill 1/s).
 - `DISK_WATERMARK` (default `0.80`) is the disk-usage ratio above which

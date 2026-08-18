@@ -59,6 +59,9 @@ services:
       PG_DSN: postgresql://astronoma:astronoma@postgres:5432/astronoma
       REDIS_URL: redis://redis:6379/0
       OLLAMA_URL: http://ollama:11434
+      # No tailscale binary or tailnet interface inside the container —
+      # exposure is enforced by the host-side port mapping below instead.
+      BIND_GUARD: container
     ports:
       - "${BIND_HOST:-127.0.0.1}:8000:8000"
     volumes:

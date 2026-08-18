@@ -3,16 +3,36 @@ import subprocess
 from functools import lru_cache
 from typing import Literal
 
+import structlog
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from core.container_detect import running_in_container
+
+logger = structlog.get_logger()
+
 _WEAK_SECRETS = {"", "changeme", "secret", "astronoma", "password"}
+
+BindGuard = Literal["host", "container", "off"]
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     astronoma_env: Literal["dev", "prod"] = "dev"
+
+    # How BIND_HOST is enforced when astronoma_env=prod (inert in dev, which
+    # always binds 127.0.0.1 regardless):
+    #   host      - bare metal: BIND_HOST must equal `tailscale ip -4`.
+    #   container - containerized: bind 0.0.0.0 inside the container: the
+    #               compose port mapping (host-side, bound to the tailnet
+    #               IP) is what actually restricts exposure. Refuses to
+    #               boot if the process isn't verifiably in a container, so
+    #               this mode can't be used to silently weaken a bare-metal
+    #               deployment.
+    #   off       - no bind enforcement at all. Dev-only; refuses to boot
+    #               under prod.
+    bind_guard: BindGuard = "host"
 
     bind_host: str = ""
     bind_port: int = Field(default=8000, ge=1, le=65535)
@@ -73,12 +93,30 @@ class Settings(BaseSettings):
                 object.__setattr__(self, "bind_host", "127.0.0.1")
             return self
 
-        # prod: fail-closed — BIND_HOST must equal `tailscale ip -4` output.
+        # prod: every BIND_GUARD mode has a refusal condition — none of them
+        # fall through to "just boot" without either a verified tailnet
+        # address or a verified container boundary.
+        if self.bind_guard == "off":
+            raise RuntimeError(
+                "ASTRONOMA_ENV=prod with BIND_GUARD=off is refused: off is a "
+                "dev-only escape hatch with no bind enforcement at all"
+            )
+
+        if self.bind_guard == "container":
+            self._resolve_bind_host_container()
+            return self
+
+        self._resolve_bind_host_host()
+        return self
+
+    def _resolve_bind_host_host(self) -> None:
+        # bare metal: BIND_HOST must equal `tailscale ip -4` output.
         tailscale = shutil.which("tailscale")
         if tailscale is None:
             raise RuntimeError(
-                "ASTRONOMA_ENV=prod requires tailscale on PATH to verify BIND_HOST "
-                "(fail-closed: refusing to guess a bind address)"
+                "ASTRONOMA_ENV=prod with BIND_GUARD=host requires tailscale on "
+                "PATH to verify BIND_HOST (fail-closed: refusing to guess a "
+                "bind address)"
             )
         result = subprocess.run(
             [tailscale, "ip", "-4"], capture_output=True, text=True, timeout=5
@@ -99,7 +137,29 @@ class Settings(BaseSettings):
             )
         if self.bind_host in ("0.0.0.0", ""):
             raise RuntimeError("refusing to bind 0.0.0.0 in prod")
-        return self
+
+    def _resolve_bind_host_container(self) -> None:
+        # containerized: exposure is enforced by the host-side compose port
+        # mapping (bound to the tailnet IP), not by the process itself —
+        # there's no tailscale binary or tailnet interface inside the
+        # container to check against. Still fail-closed: refuse to boot if
+        # this process isn't verifiably inside a container, so this mode
+        # can't be used to accidentally bind 0.0.0.0 on bare metal.
+        if not running_in_container():
+            raise RuntimeError(
+                "BIND_GUARD=container requires the process to actually be "
+                "running inside a container (found neither /.dockerenv nor a "
+                "docker/containerd marker in /proc/1/cgroup); refusing to "
+                "boot rather than silently weaken a bare-metal deployment"
+            )
+        object.__setattr__(self, "bind_host", "0.0.0.0")
+        logger.info(
+            "bind_guard_container_mode",
+            detail=(
+                "binding 0.0.0.0 inside the container; Tailscale-only exposure "
+                "is enforced by the host's compose port mapping, not this process"
+            ),
+        )
 
 
 @lru_cache

@@ -381,9 +381,23 @@ self-hosted runner (the laptop).
 
 - **Stack:** `docker-compose.prod.yml` — gateway, postgres:16 (named volume),
   redis:7 (`appendonly yes, appendfsync everysec, maxmemory 512mb,
-  maxmemory-policy noeviction`), ollama (models volume). Gateway
-  `BIND_HOST=<tailscale-ip>` resolved via `tailscale ip -4`; refuse to boot if
-  absent (fail-closed).
+  maxmemory-policy noeviction`), ollama (models volume). Gateway bind
+  enforcement is fail-closed under `ASTRONOMA_ENV=prod`, but *where* it's
+  enforced depends on `BIND_GUARD` (default `host`):
+  - `host` (bare metal): `BIND_HOST=<tailscale-ip>` resolved via
+    `tailscale ip -4`; refuse to boot if absent or mismatched.
+  - `container` (this compose stack): the gateway container has no
+    tailscale binary and no tailnet interface in its network namespace, so
+    the in-process check is meaningless there — it would either fail
+    closed permanently or have to be weakened. Instead the gateway binds
+    `0.0.0.0` inside the container, and Tailscale-only exposure is
+    enforced at the host boundary by the compose port mapping
+    (`"${BIND_HOST}:8000:8000"`, bound to the tailnet IP — never
+    `0.0.0.0` on the host side). `container` mode still refuses to boot if
+    the process isn't verifiably inside a container, so it can't be
+    pointed at a bare-metal deployment by mistake.
+  - `off`: no enforcement; refuses to boot under `ASTRONOMA_ENV=prod`
+    regardless (dev-only escape hatch).
 - **Host:** systemd `astronoma.service` → `docker compose up`; `Restart=always`;
   lid-ignore, AC auto-power-on; unattended-upgrades.
 - **Migrations:** Alembic on start, advisory-locked.
