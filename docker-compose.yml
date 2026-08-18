@@ -1,0 +1,71 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: astronoma
+      POSTGRES_PASSWORD: astronoma
+      POSTGRES_DB: astronoma
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U astronoma"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 512mb
+      --maxmemory-policy noeviction
+    ports:
+      - "127.0.0.1:16379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Not started in local dev (`make dev`) — this machine already runs a native
+  # Ollama on :11434 which OLLAMA_URL points to instead. Used by `make up`
+  # (full containerized stack) via the ollama-full profile.
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["full"]
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollamadata:/root/.ollama
+    environment:
+      OLLAMA_NUM_THREAD: "2"
+
+  gateway:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      PG_DSN: postgresql://astronoma:astronoma@postgres:5432/astronoma
+      REDIS_URL: redis://redis:6379/0
+      OLLAMA_URL: http://ollama:11434
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:8000:8000"
+    volumes:
+      - chunkdata:/srv/astronoma/chunks
+
+volumes:
+  pgdata:
+  redisdata:
+  ollamadata:
+  chunkdata:

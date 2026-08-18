@@ -1,0 +1,172 @@
+# Astronoma
+
+A single-node personal cloud platform: S3-style resumable object storage,
+GCP-style IAM with user-composable custom roles, token-bucket rate limiting,
+write-behind caching, and streaming local AI inference — all on one machine,
+reachable only over Tailscale.
+
+Full design docs: [`docs/HLD.md`](docs/HLD.md) (architecture, requirements,
+alternatives considered) and [`docs/LLD.md`](docs/LLD.md) (schema, algorithms,
+every Lua script, package-level implementation contract).
+
+## What's here
+
+| Capability | Where |
+|---|---|
+| Auth: signup/login, JWT + HMAC-signed API keys, refresh-token rotation with theft detection | [`iam/`](iam) |
+| Authorization: fixed permission catalog, custom roles, global/bucket-scoped bindings | [`iam/`](iam) |
+| Object storage: buckets, simple PUT/GET, content-addressed chunk store, GC | [`storage/`](storage) |
+| Resumable multipart uploads: idempotent parts, crash/resume, one-shot complete/abort | [`storage/`](storage) |
+| Write-behind cache: Redis Streams → Postgres, crash recovery, exactly-once apply | [`writebehind/`](writebehind) |
+| Per-principal rate limiting: token bucket in Lua, atomic in Redis | [`app/middleware/ratelimit.py`](app/middleware/ratelimit.py) |
+| Streaming AI: SSE relay to Ollama, cancel-on-disconnect | [`ai/`](ai) |
+| Observability: `/healthz`, `/readyz`, Prometheus `/metrics`, structured JSON logs | [`observability/`](observability) |
+
+Every module above is wired together and integration-tested against real
+Postgres/Redis (via testcontainers) — not mocked.
+
+## Quickstart
+
+Requires Docker, [`uv`](https://docs.astral.sh/uv/), and Python 3.12.
+
+```bash
+cp .env.example .env
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"   # run twice,
+```
+
+Paste the two generated values into `.env` as `JWT_SECRET` and
+`API_KEY_ENC_SECRET`. Then:
+
+```bash
+make deps      # uv sync
+make dev       # starts postgres + redis in Docker
+make run       # runs the gateway locally with --reload
+```
+
+`make run` applies Alembic migrations and seeds the permission catalog on
+startup. The AI module expects an Ollama instance reachable at
+`OLLAMA_URL` (defaults to `http://localhost:11434`) — either run one
+natively on the host, or use `make up` for the fully containerized stack
+(gateway + postgres + redis + ollama, via Docker Compose's `full` profile).
+
+Verify it's up:
+
+```bash
+curl http://127.0.0.1:8000/healthz
+curl http://127.0.0.1:8000/readyz    # 200 once PG/Redis/write-behind are all healthy
+```
+
+### First request
+
+```bash
+curl -X POST http://127.0.0.1:8000/iam/auth/signup \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"correct-horse-battery","display_name":"You"}'
+```
+
+The response includes your principal, a `viewer` role binding, and an API
+key secret **shown once**. Use the returned `access_token` (or sign
+requests with the API key per the HMAC scheme in `docs/LLD.md` §6) as a
+Bearer token on everything else:
+
+```bash
+curl -X POST http://127.0.0.1:8000/iam/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"correct-horse-battery"}'
+
+curl -X POST http://127.0.0.1:8000/storage/buckets \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"name":"photos"}'
+
+curl -X PUT http://127.0.0.1:8000/storage/buckets/photos/objects/hello.txt \
+  -H "Authorization: Bearer $ACCESS_TOKEN" --data-binary 'hello astronoma'
+
+curl http://127.0.0.1:8000/storage/buckets/photos/objects/hello.txt \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Interactive API docs are at `/docs` once the gateway is running.
+
+## Project layout
+
+```
+app/            FastAPI wiring: config, middleware, composition root, lifespan
+core/           Framework-free primitives: errors, ULIDs, crypto, threadpool
+db/             asyncpg pool, advisory locks, Alembic migrations
+iam/            Principals, API keys, roles, bindings, permission resolution
+storage/        Buckets, objects, chunk store, multipart sessions, GC
+writebehind/    Redis Streams bus → Postgres flusher, crash recovery
+ai/             Ollama client, SSE streaming, model alias map
+observability/  /healthz, /readyz, /metrics
+tests/          unit/ (pure Python) + integration/ (testcontainers)
+docs/           HLD.md, LLD.md
+```
+
+Each domain module (`iam`, `storage`, `ai`) follows the same shape:
+`ports.py` (Protocols the service depends on) → `service.py` (business
+logic, framework-free) → `repo_pg.py` / Redis adapters (concrete
+implementations) → `router.py` (FastAPI endpoints). Services never import
+concrete adapters directly — enforced by `import-linter` (`make lint`).
+
+## Common commands
+
+```bash
+make dev            # start postgres + redis for local dev
+make run             # run the gateway with --reload
+make migrate         # apply Alembic migrations manually
+make test            # run the full test suite (spins up testcontainers)
+make lint             # ruff + import-linter (architecture boundaries)
+make typecheck        # mypy --strict
+make top              # curl /metrics, pretty-printed
+make gc-now           # run the chunk GC sweep once, standalone
+make verify-store     # re-hash every chunk on disk against its own content
+                       # address; catches corruption/missing chunks (add
+                       # --sample N to check a random subset instead of all)
+make up               # full containerized stack (gateway+pg+redis+ollama)
+make down             # stop the containerized stack
+```
+
+## Testing
+
+```bash
+make test
+```
+
+Runs 49 tests: pure-Python unit tests (HMAC vectors, permission-union
+logic, ULIDs, AES-GCM roundtrips) plus integration tests that spin up real
+Postgres and Redis containers via `testcontainers` and exercise the actual
+service layer — signup→login→refresh-rotation-with-reuse-detection,
+bucket-scoped custom roles, the token bucket's burst/refill/concurrency
+properties, a full multipart upload with simulated crash + resume +
+byte-compared download, GC reclaiming only zero-refcount chunks, and a
+simulated flusher crash whose pending write-behind op is correctly
+reclaimed and applied exactly once on recovery.
+
+## Configuration
+
+All settings are environment variables (see `.env.example` for the full
+list with defaults). A few worth knowing about:
+
+- `ASTRONOMA_ENV=dev` skips the Tailscale-bind check and defaults
+  `BIND_HOST` to `127.0.0.1`. Setting it to `prod` requires `tailscale` on
+  `PATH` and refuses to boot unless `BIND_HOST` matches `tailscale ip -4` —
+  a fail-closed guard against ever binding a non-tailnet interface.
+- `RL_CAPACITY` / `RL_REFILL` control the per-principal token bucket
+  (default: burst of 5, refill 1/s).
+- `DISK_WATERMARK` (default `0.80`) is the disk-usage ratio above which
+  writes start returning `507 STORAGE_FULL`. On macOS/APFS, `statvfs`
+  reports usage very differently from `df` because of purgeable/snapshot
+  space — if local writes 507 unexpectedly on a Mac, that's why; it
+  doesn't happen on the Linux (ext4/xfs) target deployment.
+- `AI_MODEL_FAST` / `AI_MODEL_SMART` map the `fast`/`smart` aliases in
+  `/ai/generate` to actual Ollama model tags (defaults: `qwen2.5:0.5b` /
+  `llama3.2:1b`). Override to whatever's already pulled locally.
+
+## Deployment
+
+Target: a single Ubuntu 24.04 host (originally sized for an Intel i7-5600U
+laptop, 8 GB RAM), reachable only via Tailscale. `docker-compose.yml`
+defines the full stack; `Dockerfile` builds the gateway image. See
+`docs/HLD.md` §12 for the systemd unit, backup strategy, and DR runbook,
+and `docs/LLD.md` for the exact boot sequence (migrations under an
+advisory lock, write-behind recovery replay, then `/readyz` goes green).
