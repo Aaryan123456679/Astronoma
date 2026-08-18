@@ -46,6 +46,7 @@ class RedisUploadSessionStore:
             pipe.hset(
                 key,
                 mapping={
+                    "org": session.org,
                     "bucket": session.bucket,
                     "key": session.key,
                     "principal_id": session.principal_id,
@@ -68,6 +69,7 @@ class RedisUploadSessionStore:
             return None
         return UploadSession(
             id=upload_id,
+            org=raw["org"],
             bucket=raw["bucket"],
             key=raw["key"],
             principal_id=raw["principal_id"],

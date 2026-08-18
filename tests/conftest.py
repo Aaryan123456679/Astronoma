@@ -85,7 +85,10 @@ async def pg_pool(migrated_pool):
     the whole `roles` table too (roles.created_by references principals)
     even though system roles have created_by=NULL. Deleting custom roles
     first, then plain-DELETEing principals (which only cascades to rows
-    that actually reference them) avoids that trap.
+    that actually reference them) avoids that trap. buckets/objects
+    reference both principals and organizations, so they're cleared before
+    either; organizations is cleared last since principals/buckets/roles
+    all reference it.
     """
     yield migrated_pool
     await migrated_pool.execute("DELETE FROM roles WHERE is_system = FALSE")
@@ -93,6 +96,7 @@ async def pg_pool(migrated_pool):
     await migrated_pool.execute("TRUNCATE TABLE buckets CASCADE")
     await migrated_pool.execute("DELETE FROM principals")
     await migrated_pool.execute("TRUNCATE TABLE applied_ops, audit_log CASCADE")
+    await migrated_pool.execute("DELETE FROM organizations")
 
 
 @pytest_asyncio.fixture

@@ -41,13 +41,15 @@ astronoma/
 │   ├── main.py                # FastAPI app factory, lifespan, router mount
 │   ├── container.py           # composition root: build concretes, inject ports
 │   ├── config.py              # Settings (pydantic-settings); fail-closed checks
+│   ├── bootstrap_owner.py     # CLI-only: mints the first owner principal (no HTTP path)
 │   ├── middleware/
 │   │   ├── request_id.py      # ULID → request.state + X-Request-Id
 │   │   ├── auth.py            # JWT + HMAC → Principal; sets request.state.principal
 │   │   ├── ratelimit.py       # EVALSHA token_bucket; 429 + Retry-After
 │   │   ├── logging.py         # structlog binding + access log line
 │   │   └── errors.py          # AstronomaError → envelope
-│   └── deps.py                # FastAPI Depends() helpers (get_principal, require_perm)
+│   └── deps.py                # FastAPI Depends() helpers (get_principal, require_perm,
+│                               # require_owner, and the org-membership gate)
 ├── core/
 │   ├── errors.py              # AstronomaError hierarchy + code registry
 │   ├── ids.py                 # ulid_new(), is_ulid()
@@ -55,27 +57,28 @@ astronoma/
 │   ├── hashing.py             # argon2id, sha256_stream, hmac_sha256, constant_time_eq
 │   └── threadpool.py          # bounded ThreadPoolExecutor(max_workers=2) + run_cpu()
 ├── iam/
-│   ├── ports.py               # PrincipalRepo, KeyRepo, RoleRepo, BindingRepo, TokenStore (Protocols)
-│   ├── models.py              # Principal, ApiKey, Role, Binding, Permission (pydantic)
+│   ├── ports.py               # PrincipalRepo, KeyRepo, RoleRepo, BindingRepo, OrgRepo, TokenStore (Protocols)
+│   ├── models.py              # Organization, Principal, ApiKey, Role, Binding, Permission (pydantic)
 │   ├── service.py             # AuthService, IamService (business logic)
 │   ├── repo_pg.py             # asyncpg implementations of the *Repo ports
 │   ├── cache.py               # IamCache (Redis): permission-set get/set/invalidate
 │   ├── permissions.py         # PERMISSION_CATALOG (frozen), SYSTEM_ROLES
-│   └── router.py              # /iam/* endpoints
+│   ├── orgs_router.py         # /orgs endpoints (owner-only org lifecycle)
+│   └── router.py              # auth_router (/iam/auth/*, public) + router (/orgs/{org}/iam/*)
 ├── storage/
 │   ├── ports.py               # ObjectRepo, BucketRepo, ChunkRepo, UploadSessionStore, ChunkBlobStore
-│   ├── models.py              # Bucket, Object, Chunk, UploadSession, PartManifest
+│   ├── models.py              # Bucket, Object, Chunk, UploadSession, PartManifest (all org-scoped except Chunk)
 │   ├── service.py             # BucketService, ObjectService, UploadService
 │   ├── repo_pg.py             # PG metadata repos
 │   ├── sessions_redis.py      # UploadSessionStore over Redis (Lua-guarded)
-│   ├── chunkstore.py          # ChunkBlobStore: sha-addressed FS, tmp→fsync→rename
+│   ├── chunkstore.py          # ChunkBlobStore: sha-addressed FS, tmp→fsync→rename (org-agnostic by design)
 │   ├── gc.py                  # advisory-locked refcount==0 sweep
-│   └── router.py              # /storage/* endpoints
+│   └── router.py              # /orgs/{org}/storage/* endpoints
 ├── ai/
 │   ├── ports.py               # InferenceBackend (Protocol)
 │   ├── ollama.py              # httpx streaming client; cancel-on-disconnect
 │   ├── service.py             # model map resolve; SSE relay generator
-│   └── router.py              # /ai/* endpoints
+│   └── router.py              # /orgs/{org}/ai/* endpoints (org param only gates membership)
 ├── writebehind/
 │   ├── ports.py               # WriteBehindBus (enqueue), Flusher
 │   ├── bus_redis.py           # XADD via MULTI with the cache write
@@ -138,12 +141,25 @@ resolved from `tailscale ip -4` (fail-closed, no accidental public bind).
 
 ---
 
-## 3. Postgres Schema (Alembic `0001_init`)
+## 3. Postgres Schema (Alembic `0001_init` + `0002_organizations`)
 
 All tables `TEXT` PKs (ULID) unless noted. `updated_at` maintained by trigger
-`set_updated_at()`.
+`set_updated_at()`. `0002_organizations` is additive except for
+`buckets`/`objects`/`upload_sessions`, which it drops and recreates (no
+in-place composite-PK ALTER) — safe only because nothing was deployed with
+real data yet; the migration's downgrade is symmetric and round-trip tested.
 
 ```sql
+-- ── organizations (0002) ──────────────────────────────────────
+CREATE TABLE organizations (
+  slug          TEXT PRIMARY KEY,                         -- same charset rule as bucket names
+  display_name  TEXT NOT NULL,
+  disabled      BOOLEAN NOT NULL DEFAULT FALSE,            -- owner can disable a whole org
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- + trg_organizations_updated (reuses set_updated_at())
+
 -- ── principals ────────────────────────────────────────────────
 CREATE TABLE principals (
   id            TEXT PRIMARY KEY,                         -- ULID
@@ -152,9 +168,13 @@ CREATE TABLE principals (
   display_name  TEXT NOT NULL,
   password_hash TEXT,                                     -- argon2id; NULL for SA
   disabled      BOOLEAN NOT NULL DEFAULT FALSE,
+  org_id        TEXT REFERENCES organizations(slug),       -- (0002) NULL only for owners
+  is_owner      BOOLEAN NOT NULL DEFAULT FALSE,             -- (0002) instance-wide, non-delegable
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_owner_org CHECK (is_owner = (org_id IS NULL))
 );
+CREATE INDEX idx_principals_org ON principals(org_id);      -- (0002)
 
 -- ── api_keys (named, multiple per principal) ──────────────────
 CREATE TABLE api_keys (
@@ -192,13 +212,19 @@ CREATE TABLE permissions (
 -- ── roles (system + custom) ───────────────────────────────────
 CREATE TABLE roles (
   id            TEXT PRIMARY KEY,                         -- ULID; system roles use fixed ids
-  name          TEXT NOT NULL UNIQUE,                     -- e.g. "viewer", "photo-uploader"
+  name          TEXT NOT NULL,                            -- e.g. "viewer", "photo-uploader"
   description   TEXT NOT NULL DEFAULT '',
   is_system     BOOLEAN NOT NULL DEFAULT FALSE,           -- immutable if TRUE
+  org_id        TEXT REFERENCES organizations(slug),      -- (0002) NULL for the 3 shared system roles
   created_by    TEXT REFERENCES principals(id),
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_role_org CHECK (is_system = (org_id IS NULL))
 );
+-- (0002) name uniqueness is scoped, not global: system roles share one
+-- namespace, custom roles are unique per-org (two orgs may each have "auditor")
+CREATE UNIQUE INDEX idx_roles_system_name ON roles(name) WHERE is_system;
+CREATE UNIQUE INDEX idx_roles_org_name ON roles(org_id, name) WHERE NOT is_system;
 
 CREATE TABLE role_permissions (
   role_id       TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
@@ -219,15 +245,19 @@ CREATE TABLE role_bindings (
 );
 CREATE INDEX idx_bindings_principal ON role_bindings(principal_id);
 
--- ── buckets ───────────────────────────────────────────────────
+-- ── buckets ─── (0002: dropped + recreated with a composite PK) ─
 CREATE TABLE buckets (
-  name          TEXT PRIMARY KEY,                         -- DNS-ish, ^[a-z0-9][a-z0-9-]{1,62}$
+  org_id        TEXT NOT NULL REFERENCES organizations(slug),
+  name          TEXT NOT NULL,                             -- DNS-ish, ^[a-z0-9][a-z0-9-]{1,62}$
   owner_id      TEXT NOT NULL REFERENCES principals(id),
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  object_count  BIGINT NOT NULL DEFAULT 0                 -- maintained in object tx
+  object_count  BIGINT NOT NULL DEFAULT 0,                  -- maintained in object tx
+  PRIMARY KEY (org_id, name)                                -- bucket names are unique per-org, not globally
 );
 
 -- ── chunks (content-addressed, refcounted) ────────────────────
+-- deliberately UNCHANGED by 0002 — org-agnostic by design (see §7.1 note):
+-- two orgs uploading byte-identical content share the same disk chunk.
 CREATE TABLE chunks (
   sha256        TEXT PRIMARY KEY,                         -- 64 hex
   size_bytes    BIGINT NOT NULL,
@@ -236,10 +266,11 @@ CREATE TABLE chunks (
 );
 CREATE INDEX idx_chunks_zero_ref ON chunks(sha256) WHERE refcount = 0;  -- GC scan
 
--- ── objects ───────────────────────────────────────────────────
+-- ── objects ─── (0002: dropped + recreated) ────────────────────
 CREATE TABLE objects (
   id            TEXT PRIMARY KEY,                         -- ULID
-  bucket        TEXT NOT NULL REFERENCES buckets(name) ON DELETE RESTRICT,
+  org_id        TEXT NOT NULL,
+  bucket        TEXT NOT NULL,
   key           TEXT NOT NULL,
   size_bytes    BIGINT NOT NULL,
   content_type  TEXT NOT NULL DEFAULT 'application/octet-stream',
@@ -247,13 +278,15 @@ CREATE TABLE objects (
   manifest      JSONB NOT NULL,                           -- ["<sha>", ...] ordered part shas
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE (bucket, key)                                    -- last-writer-wins overwrite
+  UNIQUE (org_id, bucket, key),                            -- last-writer-wins overwrite, per-org
+  FOREIGN KEY (org_id, bucket) REFERENCES buckets(org_id, name) ON DELETE RESTRICT
 );
-CREATE INDEX idx_objects_list ON objects(bucket, key);    -- keyset pagination
+CREATE INDEX idx_objects_list ON objects(org_id, bucket, key);    -- keyset pagination
 
--- ── upload_sessions (audit mirror of Redis truth) ─────────────
+-- ── upload_sessions (audit mirror of Redis truth) ─── (0002: + org_id) ─
 CREATE TABLE upload_sessions (
   id            TEXT PRIMARY KEY,                         -- upload_id (ULID)
+  org_id        TEXT NOT NULL,
   bucket        TEXT NOT NULL,
   key           TEXT NOT NULL,
   principal_id  TEXT NOT NULL REFERENCES principals(id),
@@ -265,11 +298,12 @@ CREATE TABLE upload_sessions (
   terminal_at   TIMESTAMPTZ
 );
 
--- ── audit (flushed from audit:stream) ─────────────────────────
+-- ── audit (flushed from audit:stream) ─── (0002: + org_id) ────
 CREATE TABLE audit_log (
   id            TEXT PRIMARY KEY,                         -- ULID = stream op id
   ts            TIMESTAMPTZ NOT NULL,
   principal_id  TEXT,
+  org_id        TEXT,                                     -- nullable: owner-level actions may have none
   action        TEXT NOT NULL,                            -- e.g. iam.keys.revoke
   target        TEXT,
   request_id    TEXT,
@@ -281,10 +315,15 @@ CREATE TABLE audit_log (
 
 - `chunks.refcount` is only ever mutated inside the object-insert / object-delete
   transaction. GC reads `refcount=0` under advisory lock (§7.3).
-- `objects (bucket,key)` unique ⇒ overwrite = upsert; old manifest's chunks are
-  `refcount--` in the same tx that `refcount++`s the new ones.
+- `objects (org_id,bucket,key)` unique ⇒ overwrite = upsert; old manifest's
+  chunks are `refcount--` in the same tx that `refcount++`s the new ones.
 - `buckets.object_count` is incremented/decremented in the same tx; bucket DELETE
   asserts `object_count = 0`.
+- Bucket-scoped role bindings additionally require the target bucket to exist
+  within the bound principal's own org (`IamService.create_binding`) — a
+  cross-org bucket-scope grant is rejected before it reaches the DB, since it
+  would otherwise be a real privilege-escalation path once the org gate itself
+  is bypassed by nothing (there's no other check on `scope_bucket`'s org).
 
 ---
 
@@ -297,12 +336,15 @@ CREATE TABLE audit_log (
 | `nonce:{nonce}` | String `1` | 600 s | HMAC replay guard | auth middleware (SETNX) |
 | `sess:{upload_id}` | Hash (see below) | 24 h idle | upload session truth | UploadSessionStore |
 | `sess:{upload_id}:parts` | Bitfield / Hash `{n: sha}` | 24 h idle | received parts + shas | part handler |
-| `objcache:{bucket}:{key}` | Hash (obj metadata) | 300 s | read cache | wb bus / ObjectService |
+| `objcache:{org}:{bucket}:{key}` | Hash (obj metadata) | 300 s | read cache | wb bus / ObjectService |
 | `wb:stream` | Stream | trimmed on XACK | write-behind ops | wb bus |
 | `audit:stream` | Stream | trimmed on XACK | audit + IAM events | services |
 
-**Session hash fields:** `bucket, key, principal_id, size, chunk_size,
-parts_total, status, created_at, last_activity`. `last_activity` is bumped on
+**Session hash fields:** `org, bucket, key, principal_id, size, chunk_size,
+parts_total, status, created_at, last_activity`. The router's
+`_check_session_scope()` reads `org` back and 404s (not 403 — avoids leaking
+cross-org existence) if it doesn't match the URL's `{org}`, before the normal
+permission check runs. `last_activity` is bumped on
 every part PUT; the idle sweeper (24 h) and Redis key TTL both key off it — the
 TTL is refreshed on each activity (`PEXPIRE sess:{id} 86400`).
 
@@ -319,7 +361,7 @@ loudly (503) — acceptable, since it means something is wrong.
 ```python
 PERMISSION_CATALOG: frozenset[str] = frozenset({
     # iam
-    "iam.principals.read", "iam.principals.manage",
+    "iam.principals.read", "iam.principals.manage", "iam.principals.create",
     "iam.keys.manage",
     "iam.roles.read", "iam.roles.manage",
     "iam.bindings.manage",
@@ -334,8 +376,14 @@ PERMISSION_CATALOG: frozenset[str] = frozenset({
 ```
 
 Custom roles may reference only names in this set (validated on role create).
+`iam.principals.create` is required to create a principal inside an org (an
+org-admin needs it bound; the owner bypasses the catalog entirely). Org
+lifecycle (`create`/`list`/`disable` an org) is deliberately **not** in the
+catalog at all — it's gated by `require_owner`, outside the delegable RBAC
+system, matching "controlled by the host."
 
-**System roles (immutable, `is_system=TRUE`, seeded):**
+**System roles (immutable, `is_system=TRUE`, `org_id IS NULL`, shared across
+every org, seeded once):**
 
 | Role | Permissions |
 |---|---|
@@ -343,15 +391,26 @@ Custom roles may reference only names in this set (validated on role create).
 | `editor` | viewer + `storage.objects.write/delete`, `storage.uploads.create`, `storage.buckets.create`, `ai.generate` |
 | `admin` | entire catalog |
 
-Signup grants the new principal a **`viewer`** global binding.
+A principal created via `POST /orgs/{org}/iam/principals` gets a **`viewer`**
+global binding, scoped by the principal's own `org_id` the same way every
+other binding is. The **owner** principal (created only by
+`app/bootstrap_owner.py`) gets **no binding at all** — `is_owner` bypasses
+`ResolvedPermissions.allows()` unconditionally, so a role would be inert.
 
 ### 5.2 Ports (`iam/ports.py`)
 
 ```python
+class OrgRepo(Protocol):                                   # (0002)
+    async def create(self, o: Organization) -> None: ...
+    async def get(self, slug: str) -> Organization | None: ...
+    async def list_all(self) -> list[Organization]: ...
+    async def set_disabled(self, slug: str, disabled: bool) -> None: ...
+
 class PrincipalRepo(Protocol):
-    async def create(self, p: Principal) -> None: ...
+    async def create(self, p: Principal) -> None: ...       # p.org_id/is_owner set by caller
     async def get(self, pid: str) -> Principal | None: ...
     async def get_by_email(self, email: str) -> Principal | None: ...
+    async def list_by_org(self, org_id: str) -> list[Principal]: ...   # was list_all()
     async def set_disabled(self, pid: str, disabled: bool) -> None: ...
 
 class KeyRepo(Protocol):
@@ -362,16 +421,21 @@ class KeyRepo(Protocol):
     async def touch_last_used(self, key_id: str) -> None: ...
 
 class RoleRepo(Protocol):
-    async def create(self, r: Role, perms: set[str]) -> None: ...
+    async def create(self, r: Role, perms: set[str]) -> None: ...   # r.org_id: None ⇒ system role
+    async def get_by_name(self, name: str, org_id: str | None) -> Role | None: ...
+        # org_id=None looks up a shared system role; otherwise a custom role scoped to that org
     async def get(self, role_id: str) -> Role | None: ...
+    async def list_visible_to_org(self, org_id: str) -> list[Role]: ...  # was list_all()
+        # system roles (org_id IS NULL) ∪ this org's custom roles
     async def update_perms(self, role_id: str, perms: set[str]) -> None: ...
     async def delete(self, role_id: str) -> None: ...       # blocked if bound
 
 class BindingRepo(Protocol):
     async def create(self, b: Binding) -> None: ...
     async def delete(self, binding_id: str) -> None: ...
-    async def resolve_permissions(self, pid: str) -> dict[str, set[str]]: ...
-        # → {"global": {perms}, "bucket:<name>": {perms}, ...}
+    async def list_by_org(self, org_id: str) -> list[Binding]: ...    # was list_all()
+    async def resolve_permissions(self, pid: str) -> ResolvedPermissions: ...
+        # → global/bucket perm sets + disabled + org_id + is_owner (see §5.3)
 
 class TokenStore(Protocol):                                # refresh tokens
     async def issue(self, pid: str, chain_id: str | None) -> tuple[str, str]: ...  # (token, id)
@@ -381,20 +445,28 @@ class TokenStore(Protocol):                                # refresh tokens
 
 ### 5.3 Permission resolution & cache (`iam/cache.py`)
 
-The resolved permission object cached in `iamcache:{pid}`:
+The resolved permission object cached in `iamcache:{pid}` (schema version
+bumped to `v: 2` when `org_id`/`is_owner` were added — a `ValidationError` on
+`model_validate_json` against a stale `v: 1` shape is treated as a cache miss,
+not a crash, so old cache entries left over from before an upgrade degrade
+gracefully instead of 500ing):
 
 ```json
 {
   "global": ["storage.buckets.list", "..."],
   "buckets": { "photos": ["storage.objects.write", "..."] },
   "disabled": false,
-  "v": 1
+  "org_id": "acme",
+  "is_owner": false,
+  "v": 2
 }
 ```
 
 **Resolve (cache miss):**
 
 ```sql
+SELECT disabled, org_id, is_owner FROM principals WHERE id = $1;
+
 SELECT rb.scope_type, rb.scope_bucket, rp.permission
 FROM role_bindings rb
 JOIN role_permissions rp ON rp.role_id = rb.role_id
@@ -402,37 +474,90 @@ WHERE rb.principal_id = $1;
 ```
 
 Union per scope; a `global` grant satisfies any scope check, a `bucket:X` grant
-satisfies only checks against bucket `X`. Cache `SET iamcache:{pid} <json> EX
-300`.
+satisfies only checks against bucket `X`. `org_id`/`is_owner` are carried
+through unchanged from the principal row — they aren't derived from bindings,
+since owner status and org membership sit outside the RBAC system entirely.
+Cache `SET iamcache:{pid} <json> EX 300`.
 
-**Permission check (`app/deps.py::require_perm`):**
+**Permission check is now two gates, run in this order** — the org-membership
+gate first (`app/deps.py::check_permission`), then the pre-existing
+allow/deny logic (`ResolvedPermissions.allows`), unchanged in its own
+semantics:
 
 ```python
-def check(perms, need: str, scope: Scope) -> bool:
-    if perms["disabled"]:
-        return False
-    if need in perms["global"]:
-        return True
-    if scope.bucket and need in perms["buckets"].get(scope.bucket, ()):
-        return True
-    return False
+# app/deps.py — gate 1: org membership (new in 0002)
+def check_permission(perms, need: str, *, org: str | None = None, bucket: str | None = None) -> None:
+    if org is not None and not perms.is_owner and perms.org_id != org:
+        raise PermissionDenied(need)          # caller isn't in this org, and isn't the owner
+    if not perms.allows(need, bucket=bucket):
+        raise PermissionDenied(need)
+
+# iam/models.py — gate 2: the original scope logic, +1 short-circuit
+class ResolvedPermissions(BaseModel):
+    def allows(self, need: str, *, bucket: str | None = None) -> bool:
+        if self.disabled:
+            return False
+        if self.is_owner:
+            return True                        # owner bypasses everything unconditionally
+        if need in self.global_:
+            return True
+        return bool(bucket and need in self.buckets.get(bucket, frozenset()))
 ```
+
+Router handlers never call `check_permission` directly — `require_perm(...)`
+(a `Depends()` factory) reads the `{org}` path param automatically
+(`org_path_param="org"` by default) and passes it through, so every
+`/orgs/{org}/...` route gets the membership gate for free without a
+per-route change. `require_owner` is a separate dependency for the `/orgs`
+lifecycle routes — it checks `perms.is_owner` directly and never consults
+the permission catalog at all (org lifecycle isn't a delegable permission).
+
+**Why the org gate can be a thin pre-check instead of a rewrite:** a regular
+principal belongs to exactly one org, so its `global`/`bucket` grants are
+already implicitly "within my org" — nothing in `role_bindings` or
+`role_permissions` needed an `org_id` column of its own. The one place an
+org boundary had to be enforced explicitly beyond the two gates above is
+`IamService.create_binding`: a bucket-scoped binding's `scope_bucket` is a
+free-text bucket name, not derived from the URL, so it's checked against the
+bound principal's own `org_id` before the binding is written — otherwise a
+caller could grant themselves access to a same-named bucket in a different
+org.
 
 **Invalidation (write-through, the security exemption):** any of key revoke,
 principal disable, role perm change, binding create/delete calls
 `iamcache.invalidate(pid)` = `DEL iamcache:{pid}` **after** the PG commit, in the
 same request. For role/perm changes affecting many principals, invalidate all
 principals bound to that role (`DEL` a computed set) — bounded and rare.
+Disabling an org (`PATCH /orgs/{org}`) does **not** eagerly invalidate every
+member's cache entry — `AuthService.login` checks the org's `disabled` flag
+directly on every login, and a cached, still-`allows()`-true permission set
+for an already-logged-in principal of a disabled org simply expires within
+the existing 300 s TTL like any other cache entry. This is a deliberate
+latency/complexity trade, not an oversight: org disablement is a rare, owner-
+only, non-urgent operation, unlike key revocation.
 
 ### 5.4 Auth flows (`iam/service.py::AuthService`)
 
-- **signup:** validate email unique → argon2id(password) → INSERT principal →
-  generate first API keypair (`AKA_<ulid>` + 32-byte secret, store `sha256`) →
-  INSERT `viewer` global binding → return `{principal, api_key:{id, secret}}`
-  (secret shown once).
+- **create_principal_in_org(org_id, ...)** (replaces the old public
+  `signup`): validate the org exists and isn't disabled → validate email
+  unique → argon2id(password) → INSERT principal with `org_id` set,
+  `is_owner=False` → generate first API keypair (`AKA_<ulid>` + 32-byte
+  secret, store `sha256`) → INSERT `viewer` global binding → return
+  `{principal, api_key:{id, secret}}` (secret shown once). Reachable only via
+  `POST /orgs/{org}/iam/principals`, gated by `iam.principals.create` (owner
+  or an org-admin holding that permission — never public).
+- **create_owner_principal(...)** (bootstrap-only, never reachable over
+  HTTP): INSERT principal with `org_id=None`, `is_owner=True` → generate
+  first API keypair → **no role binding** (owner bypasses the catalog, so a
+  binding would be inert). Both paths share one internal `_create_principal`
+  helper; only the org/owner/binding decision differs.
 - **login:** fetch by email → argon2 verify (constant time, always run a dummy
-  verify on unknown email to avoid user enumeration timing) → issue access JWT +
-  refresh token (new `chain_id`).
+  verify on unknown email to avoid user enumeration timing — the dummy hash
+  is precomputed once at `AuthService.__init__`, not per-request, so an
+  enumeration attack can't force a fresh argon2 hash onto the event loop on
+  its hot path) → if the principal has an `org_id`, reject with
+  `UNAUTHENTICATED` if that org is `disabled` → issue access JWT + refresh
+  token (new `chain_id`).
 - **refresh:** hash presented token → `TokenStore.rotate`:
   - token `ACTIVE` & unexpired → mark `ROTATED`, issue successor
     (`rotated_from=old.id`, same `chain_id`), return new pair.
@@ -540,23 +665,36 @@ refcount are written at object `complete()`/simple-PUT time inside the PG tx. An
 orphan file (written, session aborted) is re-adoptable and cleaned by GC's
 file-orphan pass.
 
+**Org-agnostic by design (0002):** neither the chunk path nor the `chunks`
+table carries an `org_id`. Content addressing means two different orgs
+uploading byte-identical bytes dedupe onto the same file and the same
+refcounted row — a deliberate space/simplicity trade at this scale, not an
+oversight. Every other storage table (`buckets`, `objects`,
+`upload_sessions`) does carry `org_id`; only the content-addressed layer
+underneath them doesn't.
+
 ### 7.2 Upload session store (`storage/sessions_redis.py`) — Lua-guarded
 
 Session truth lives in Redis; a PG audit row is written via write-behind on
 create and on terminal transition.
 
-**create:** `POST /storage/uploads {bucket, key, size, content_type,
+**create:** `POST /orgs/{org}/storage/uploads {bucket, key, size, content_type,
 chunk_size?}`
 ```
 parts_total = ceil(size / chunk_size)
 upload_id   = ulid_new()
-HSET sess:{id} bucket .. status=PENDING last_activity=now created_at=now
+HSET sess:{id} org .. bucket .. status=PENDING last_activity=now created_at=now
 PEXPIRE sess:{id} 86400000
-wb enqueue: upload_session_create(audit row)
+wb enqueue: upload_session_create(audit row, includes org)
 → 201 {upload_id, parts_total, chunk_size, expires_at}
 ```
 
-**part PUT** `PUT /storage/uploads/{id}/parts/{n}` header `X-Part-Sha256`:
+**part PUT** `PUT /orgs/{org}/storage/uploads/{id}/parts/{n}` header
+`X-Part-Sha256`. Before any of this runs, `_check_session_scope()` reads the
+session's own `org` field back from Redis and 404s if it doesn't match the
+URL's `{org}` (see §4's Redis key map note) — a session id is opaque and
+guessable-looking, so it's treated the same as any other cross-org id
+reference, not just checked at the URL level:
 Lua guard ensures the session is PENDING before accepting; the chunk write
 happens outside Lua (I/O), then a second Lua CAS records the part.
 
@@ -582,7 +720,7 @@ Handler flow: verify session PENDING (cheap `HGET`) → stream part to chunkstor
 part already stored with the same sha → 200 idempotent no-op. Different sha for
 same part number → 409 `CONFLICT`.
 
-**GET manifest** `GET /storage/uploads/{id}` →
+**GET manifest** `GET /orgs/{org}/storage/uploads/{id}` →
 ```json
 { "status": "PENDING",
   "parts_total": 263,
@@ -591,7 +729,7 @@ same part number → 409 `CONFLICT`.
   "expires_at": "..." }
 ```
 
-**complete** `POST /storage/uploads/{id}/complete` — one-shot CAS:
+**complete** `POST /orgs/{org}/storage/uploads/{id}/complete` — one-shot CAS:
 ```lua
 -- complete.lua : flip PENDING→COMPLETING atomically; returns 0 if not PENDING
 if redis.call('HGET', KEYS[1],'status') ~= 'PENDING' then return 0 end
@@ -621,7 +759,7 @@ Then, outside Lua, in a single PG transaction:
 If step 1/2 fails → flip back `COMPLETING→PENDING`, return 422/409 with the
 missing/mismatch detail (client can resume).
 
-**abort** `POST /storage/uploads/{id}/abort` — one-shot CAS PENDING→ABORTED; parts
+**abort** `POST /orgs/{org}/storage/uploads/{id}/abort` — one-shot CAS PENDING→ABORTED; parts
 written to chunkstore but never refcounted become file-orphans, reclaimed by GC.
 
 **Idle sweeper** (asyncio task, every 5 min): scans sessions whose
@@ -656,14 +794,14 @@ lands at `complete()`.
 GC is invoked by a periodic asyncio task (every 15 min) and exposed as
 `make gc-now` for manual runs. Metric: `chunk_gc_deleted_total`.
 
-### 7.4 Object read (`GET .../objects/{key}`)
+### 7.4 Object read (`GET /orgs/{org}/storage/buckets/{bucket}/objects/{key}`)
 
 `objcache:{bucket}:{key}` hit → return metadata + stream chunks. Miss → PG →
 cache (EX 300) → stream. Streaming: read each `manifest` chunk file in order,
 `StreamingResponse`, `Content-Length = size_bytes`, `ETag = whole_sha256`.
 Supports `Range` for single-range requests (seek across chunk boundaries).
 
-### 7.5 Simple PUT (`PUT .../objects/{key}`, ≤ 8 MB)
+### 7.5 Simple PUT (`PUT /orgs/{org}/storage/buckets/{bucket}/objects/{key}`, ≤ 8 MB)
 
 Single-shot: stream body → chunkstore (one chunk, sha computed) → enqueue
 write-behind op `object_put` (HSET objcache + XADD wb:stream). Body > 8 MB → 413
@@ -672,7 +810,7 @@ write-behind op `object_put` (HSET objcache + XADD wb:stream). Body > 8 MB → 4
 
 ### 7.6 List (keyset pagination)
 
-`GET .../objects?prefix=&cursor=&limit=` →
+`GET /orgs/{org}/storage/buckets/{bucket}/objects?prefix=&cursor=&limit=` →
 ```sql
 SELECT id,key,size_bytes,content_type,whole_sha256,created_at
 FROM objects
@@ -791,11 +929,25 @@ keyed by `op_id`:
 
 | op | PG effect (idempotent) |
 |---|---|
-| `object_put` | UPSERT objects; chunk refcount++ / old refcount--; bucket count adjust |
-| `object_delete` | DELETE object; chunk refcount--; bucket count-- |
-| `upload_session_create` | INSERT upload_sessions (audit) ON CONFLICT DO NOTHING |
+| `object_put` | UPSERT objects (keyed by `org_id,bucket,key`); chunk refcount++ / old refcount--; bucket count adjust |
+| `object_delete` | DELETE object (`org_id,bucket,key`); chunk refcount--; bucket count-- |
+| `upload_session_create` | INSERT upload_sessions (audit, incl. `org_id`) ON CONFLICT DO NOTHING |
 | `upload_session_terminal` | UPDATE upload_sessions status/terminal_at |
 | `object_complete` | (same as object_put path; from multipart complete) |
+
+Every payload carries `"org"` (0002) alongside `bucket`/`key` — it's read at
+apply time by `put_object_tx`/`delete_object_tx`, not re-derived, following
+the same "anything computed at enqueue time and needed for identity at apply
+time must be threaded through the payload" rule that also applies to the
+object `id` (§ id-stability note below).
+
+`object_put`'s payload also carries the client-minted object `id` (not just
+`org`/`bucket`/`key`): the handler mints one `id` up front for both the
+immediate cached response and the eventual PG row, so a GET that lands after
+`objcache`'s 300 s TTL expires still sees the same `id` the original PUT
+returned — `put_object_tx` only generates a fresh `id` itself on a genuine
+first insert with no id supplied; an overwrite always keeps the existing
+row's `id` regardless.
 
 Idempotency: an `applied_ops(op_id TEXT PRIMARY KEY, applied_at)` table records
 every applied op inside the flush tx; the applier `INSERT ... ON CONFLICT DO
@@ -946,11 +1098,23 @@ lifespan shutdown:
 
 ## 13. Request/Response Schemas (representative, pydantic v2)
 
+[`docs/endpoints.md`](endpoints.md) has the exhaustive per-endpoint version
+of this section (every route, not a representative sample), cross-referenced
+against the actual `*/schemas.py` files.
+
 ```python
-# ── auth ──
-class SignupReq(BaseModel):
+# ── orgs (0002; owner-only) ──
+class CreateOrgReq(BaseModel):
+    slug: constr(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$"); display_name: str
+class PatchOrgReq(BaseModel):
+    disabled: bool | None = None
+class OrgOut(BaseModel):
+    slug: str; display_name: str; disabled: bool; created_at: datetime
+
+# ── auth (0002: signup removed — no public path to a principal) ──
+class CreatePrincipalReq(BaseModel):                # POST /orgs/{org}/iam/principals
     email: EmailStr; password: SecretStr; display_name: str; key_name: str = "default"
-class SignupResp(BaseModel):
+class PrincipalCreated(BaseModel):
     principal: PrincipalOut
     api_key: ApiKeyCreated            # {id, name, secret}  ← secret shown once
 class LoginResp(BaseModel):
@@ -970,9 +1134,11 @@ class CreateBindingReq(BaseModel):
     principal_id: str; role_id: str
     scope_type: Literal["global","bucket"]; scope_bucket: str | None = None
 
-# ── storage ──
+# ── storage (org comes from the URL path, not the body — see §8) ──
 class CreateBucketReq(BaseModel):
     name: constr(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
+class BucketOut(BaseModel):
+    org: str; name: str; owner_id: str; created_at: datetime; object_count: int
 class CreateUploadReq(BaseModel):
     bucket: str; key: str; size: conint(gt=0)
     content_type: str = "application/octet-stream"
@@ -983,7 +1149,7 @@ class UploadManifest(BaseModel):
     status: str; parts_total: int
     parts_received: list[int]; parts_missing: list[int]; expires_at: datetime
 class ObjectOut(BaseModel):
-    id: str; bucket: str; key: str; size_bytes: int
+    id: str; org: str; bucket: str; key: str; size_bytes: int
     content_type: str; whole_sha256: str; created_at: datetime
 
 # ── ai ──
@@ -1003,7 +1169,9 @@ bytes. All 4xx/5xx use the §9.1 envelope.
 |---|---|
 | token bucket | property: `refill` monotone in elapsed; burst 5-then-429; `retry_after = ceil((1-tokens)/rate)` exact |
 | HMAC | golden `string_to_sign` vectors; skew ±301 s → 401; nonce reuse → 401 |
-| perm resolution | `resolve_permissions` union; global vs bucket scope matrix; disabled short-circuit |
+| perm resolution | `resolve_permissions` union; global vs bucket scope matrix; disabled short-circuit; owner bypasses everything with no grants at all; owner still denied when disabled |
+| org isolation (0002) | cross-org principal/role/binding access denied at the service layer even when the URL-level org gate is somehow satisfied; bucket-scoped binding to another org's bucket rejected; custom role name collision allowed across two different orgs but not within one; principal creation/login rejected against an unknown or disabled org; owner reaches every org's routes |
+| bootstrap CLI (0002) | `create_owner_principal` end-to-end: `is_owner`/`org_id is None`, returned key secret authenticates via real HMAC, resulting permissions bypass everything |
 | refresh rotation | issue→refresh→reuse-old → chain revoked; expired → 401 |
 | chunk store | `put` dedupe (2nd is no-op); wrong sha → 422 + tmp cleaned; fsync+rename crash sim |
 | session Lua | part on non-PENDING → NOT_PENDING; same-sha re-PUT DUP_OK; diff-sha CONFLICT; complete one-shot |

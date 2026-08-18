@@ -1,6 +1,7 @@
 PERMISSION_CATALOG: dict[str, str] = {
     # iam
     "iam.principals.read": "Read principal records",
+    "iam.principals.create": "Create principals within an org",
     "iam.principals.manage": "Enable/disable principals",
     "iam.keys.manage": "Create, list, and revoke API keys",
     "iam.roles.read": "Read the permission catalog and roles",

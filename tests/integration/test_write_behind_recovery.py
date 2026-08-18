@@ -9,14 +9,29 @@ from writebehind.recovery import replay_pending
 
 pytestmark = pytest.mark.asyncio
 
+ORG = "acme"
+
+
+async def _make_org(pg_pool, slug: str = ORG) -> str:
+    await pg_pool.execute(
+        "INSERT INTO organizations (slug, display_name) VALUES ($1,$2) "
+        "ON CONFLICT (slug) DO NOTHING",
+        slug, slug.title(),
+    )
+    return slug
+
 
 async def _make_principal_and_bucket(pg_pool, redis_client, email: str, bucket: str) -> str:
+    await _make_org(pg_pool)
     pid = ulid_new()
     await pg_pool.execute(
-        "INSERT INTO principals (id, kind, email, display_name) VALUES ($1,'user',$2,$3)",
-        pid, email, email,
+        "INSERT INTO principals (id, kind, email, display_name, org_id) "
+        "VALUES ($1,'user',$2,$3,$4)",
+        pid, email, email, ORG,
     )
-    await pg_pool.execute("INSERT INTO buckets (name, owner_id) VALUES ($1,$2)", bucket, pid)
+    await pg_pool.execute(
+        "INSERT INTO buckets (org_id, name, owner_id) VALUES ($1,$2,$3)", ORG, bucket, pid
+    )
     return pid
 
 
@@ -27,17 +42,20 @@ async def test_pending_message_survives_a_simulated_flusher_crash(pg_pool, redis
     await _make_principal_and_bucket(pg_pool, redis_client, "crash@example.com", "crash-bucket")
     await pg_pool.execute(
         """
-        INSERT INTO objects (id, bucket, key, size_bytes, content_type, whole_sha256, manifest)
-        VALUES ($1, 'crash-bucket', 'crash.txt', 5, 'text/plain', 'deadbeef', '["deadbeef"]'::jsonb)
+        INSERT INTO objects
+            (id, org_id, bucket, key, size_bytes, content_type, whole_sha256, manifest)
+        VALUES
+            ($1, $2, 'crash-bucket', 'crash.txt', 5, 'text/plain', 'deadbeef',
+             '["deadbeef"]'::jsonb)
         """,
-        ulid_new(),
+        ulid_new(), ORG,
     )
 
     bus = RedisWriteBehindBus()
     await bus.ensure_group(redis_client)
 
     op_id = ulid_new()
-    payload = {"bucket": "crash-bucket", "key": "crash.txt"}
+    payload = {"org": ORG, "bucket": "crash-bucket", "key": "crash.txt"}
     await redis_client.xadd(
         STREAM_KEY,
         {"op": "object_delete", "id": op_id, "payload": json.dumps(payload), "request_id": "r1"},
@@ -47,7 +65,9 @@ async def test_pending_message_survives_a_simulated_flusher_crash(pg_pool, redis
     assert delivered and delivered[0][1]
 
     before = await pg_pool.fetchval(
-        "SELECT count(*) FROM objects WHERE bucket='crash-bucket' AND key='crash.txt'"
+        "SELECT count(*) FROM objects "
+        "WHERE org_id=$1 AND bucket='crash-bucket' AND key='crash.txt'",
+        ORG,
     )
     assert before == 1
 
@@ -55,7 +75,9 @@ async def test_pending_message_survives_a_simulated_flusher_crash(pg_pool, redis
     assert applied == 1
 
     after = await pg_pool.fetchval(
-        "SELECT count(*) FROM objects WHERE bucket='crash-bucket' AND key='crash.txt'"
+        "SELECT count(*) FROM objects "
+        "WHERE org_id=$1 AND bucket='crash-bucket' AND key='crash.txt'",
+        ORG,
     )
     assert after == 0
 
@@ -79,7 +101,7 @@ async def test_apply_batch_skips_ops_already_in_applied_ops(pg_pool, redis_clien
         "op": "object_put",
         "payload": json.dumps(
             {
-                "bucket": "idem-bucket", "key": "x.txt", "size_bytes": 3,
+                "org": ORG, "bucket": "idem-bucket", "key": "x.txt", "size_bytes": 3,
                 "content_type": "text/plain", "whole_sha256": "abc",
                 "manifest": [["abc", 3]],
             }
@@ -89,6 +111,6 @@ async def test_apply_batch_skips_ops_already_in_applied_ops(pg_pool, redis_clien
     assert applied == 0  # skipped: op_id already in the ledger
 
     row = await pg_pool.fetchrow(
-        "SELECT 1 FROM objects WHERE bucket='idem-bucket' AND key='x.txt'"
+        "SELECT 1 FROM objects WHERE org_id=$1 AND bucket='idem-bucket' AND key='x.txt'", ORG
     )
     assert row is None  # the (already-applied-elsewhere) op body never ran here

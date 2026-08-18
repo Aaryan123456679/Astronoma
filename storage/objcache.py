@@ -7,8 +7,8 @@ _TTL_S = 300
 _TOMBSTONE_MARKER = "__deleted__"
 
 
-def _key(bucket: str, key: str) -> str:
-    return f"objcache:{bucket}:{key}"
+def _key(org: str, bucket: str, key: str) -> str:
+    return f"objcache:{org}:{bucket}:{key}"
 
 
 class RedisObjectCache:
@@ -20,8 +20,8 @@ class RedisObjectCache:
     def __init__(self, client: aioredis.Redis) -> None:
         self._r = client
 
-    async def get(self, bucket: str, key: str) -> CacheResult:
-        raw = await self._r.get(_key(bucket, key))
+    async def get(self, org: str, bucket: str, key: str) -> CacheResult:
+        raw = await self._r.get(_key(org, bucket, key))
         if raw is None:
             return None
         if raw == _TOMBSTONE_MARKER:
@@ -29,10 +29,12 @@ class RedisObjectCache:
         return ObjectMeta.model_validate_json(raw)
 
     def stage_set(self, pipe: aioredis.client.Pipeline, obj: ObjectMeta) -> None:
-        pipe.set(_key(obj.bucket, obj.key), obj.model_dump_json(), ex=_TTL_S)
+        pipe.set(_key(obj.org, obj.bucket, obj.key), obj.model_dump_json(), ex=_TTL_S)
 
-    def stage_tombstone(self, pipe: aioredis.client.Pipeline, bucket: str, key: str) -> None:
-        pipe.set(_key(bucket, key), _TOMBSTONE_MARKER, ex=_TTL_S)
+    def stage_tombstone(
+        self, pipe: aioredis.client.Pipeline, org: str, bucket: str, key: str
+    ) -> None:
+        pipe.set(_key(org, bucket, key), _TOMBSTONE_MARKER, ex=_TTL_S)
 
     async def set_from_pg(self, obj: ObjectMeta) -> None:
-        await self._r.set(_key(obj.bucket, obj.key), obj.model_dump_json(), ex=_TTL_S)
+        await self._r.set(_key(obj.org, obj.bucket, obj.key), obj.model_dump_json(), ex=_TTL_S)

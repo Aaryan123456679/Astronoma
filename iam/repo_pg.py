@@ -8,11 +8,19 @@ from core.ids import ulid_new
 from iam.models import (
     ApiKey,
     Binding,
+    Organization,
     Principal,
     ResolvedPermissions,
     Role,
     RotateResult,
 )
+
+
+def _row_to_org(row: asyncpg.Record) -> Organization:
+    return Organization(
+        slug=row["slug"], display_name=row["display_name"], disabled=row["disabled"],
+        created_at=row["created_at"], updated_at=row["updated_at"],
+    )
 
 
 def _row_to_principal(row: asyncpg.Record) -> Principal:
@@ -23,6 +31,8 @@ def _row_to_principal(row: asyncpg.Record) -> Principal:
         display_name=row["display_name"],
         password_hash=row["password_hash"],
         disabled=row["disabled"],
+        org_id=row["org_id"],
+        is_owner=row["is_owner"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -47,6 +57,7 @@ def _row_to_role(row: asyncpg.Record) -> Role:
         name=row["name"],
         description=row["description"],
         is_system=row["is_system"],
+        org_id=row["org_id"],
         created_by=row["created_by"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -64,6 +75,30 @@ def _row_to_binding(row: asyncpg.Record) -> Binding:
     )
 
 
+class PgOrgRepo:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def create(self, org: Organization) -> None:
+        await self._pool.execute(
+            "INSERT INTO organizations (slug, display_name) VALUES ($1,$2)",
+            org.slug, org.display_name,
+        )
+
+    async def get(self, slug: str) -> Organization | None:
+        row = await self._pool.fetchrow("SELECT * FROM organizations WHERE slug=$1", slug)
+        return _row_to_org(row) if row else None
+
+    async def list_all(self) -> list[Organization]:
+        rows = await self._pool.fetch("SELECT * FROM organizations ORDER BY created_at")
+        return [_row_to_org(r) for r in rows]
+
+    async def set_disabled(self, slug: str, disabled: bool) -> None:
+        await self._pool.execute(
+            "UPDATE organizations SET disabled=$2 WHERE slug=$1", slug, disabled
+        )
+
+
 class PgPrincipalRepo:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
@@ -71,10 +106,12 @@ class PgPrincipalRepo:
     async def create(self, p: Principal) -> None:
         await self._pool.execute(
             """
-            INSERT INTO principals (id, kind, email, display_name, password_hash, disabled)
-            VALUES ($1,$2,$3,$4,$5,$6)
+            INSERT INTO principals
+                (id, kind, email, display_name, password_hash, disabled, org_id, is_owner)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
             """,
             p.id, p.kind, p.email, p.display_name, p.password_hash, p.disabled,
+            p.org_id, p.is_owner,
         )
 
     async def get(self, pid: str) -> Principal | None:
@@ -85,8 +122,10 @@ class PgPrincipalRepo:
         row = await self._pool.fetchrow("SELECT * FROM principals WHERE email=$1", email)
         return _row_to_principal(row) if row else None
 
-    async def list_all(self) -> list[Principal]:
-        rows = await self._pool.fetch("SELECT * FROM principals ORDER BY created_at")
+    async def list_by_org(self, org_id: str) -> list[Principal]:
+        rows = await self._pool.fetch(
+            "SELECT * FROM principals WHERE org_id=$1 ORDER BY created_at", org_id
+        )
         return [_row_to_principal(r) for r in rows]
 
     async def set_disabled(self, pid: str, disabled: bool) -> None:
@@ -138,10 +177,10 @@ class PgRoleRepo:
         async with self._pool.acquire() as con, con.transaction():
             await con.execute(
                 """
-                INSERT INTO roles (id, name, description, is_system, created_by)
-                VALUES ($1,$2,$3,$4,$5)
+                INSERT INTO roles (id, name, description, is_system, org_id, created_by)
+                VALUES ($1,$2,$3,$4,$5,$6)
                 """,
-                r.id, r.name, r.description, r.is_system, r.created_by,
+                r.id, r.name, r.description, r.is_system, r.org_id, r.created_by,
             )
             if perms:
                 await con.executemany(
@@ -153,12 +192,21 @@ class PgRoleRepo:
         row = await self._pool.fetchrow("SELECT * FROM roles WHERE id=$1", role_id)
         return _row_to_role(row) if row else None
 
-    async def get_by_name(self, name: str) -> Role | None:
-        row = await self._pool.fetchrow("SELECT * FROM roles WHERE name=$1", name)
+    async def get_by_name(self, name: str, org_id: str | None) -> Role | None:
+        if org_id is None:
+            row = await self._pool.fetchrow(
+                "SELECT * FROM roles WHERE name=$1 AND is_system", name
+            )
+        else:
+            row = await self._pool.fetchrow(
+                "SELECT * FROM roles WHERE name=$1 AND org_id=$2", name, org_id
+            )
         return _row_to_role(row) if row else None
 
-    async def list_all(self) -> list[Role]:
-        rows = await self._pool.fetch("SELECT * FROM roles ORDER BY created_at")
+    async def list_visible_to_org(self, org_id: str) -> list[Role]:
+        rows = await self._pool.fetch(
+            "SELECT * FROM roles WHERE is_system OR org_id=$1 ORDER BY created_at", org_id
+        )
         return [_row_to_role(r) for r in rows]
 
     async def get_permissions(self, role_id: str) -> set[str]:
@@ -222,8 +270,16 @@ class PgBindingRepo:
         )
         return _row_to_binding(row) if row else None
 
-    async def list_all(self) -> list[Binding]:
-        rows = await self._pool.fetch("SELECT * FROM role_bindings ORDER BY created_at")
+    async def list_by_org(self, org_id: str) -> list[Binding]:
+        rows = await self._pool.fetch(
+            """
+            SELECT rb.* FROM role_bindings rb
+            JOIN principals p ON p.id = rb.principal_id
+            WHERE p.org_id = $1
+            ORDER BY rb.created_at
+            """,
+            org_id,
+        )
         return [_row_to_binding(r) for r in rows]
 
     async def delete(self, binding_id: str) -> None:
@@ -231,9 +287,11 @@ class PgBindingRepo:
 
     async def resolve_permissions(self, pid: str) -> ResolvedPermissions:
         principal = await self._pool.fetchrow(
-            "SELECT disabled FROM principals WHERE id=$1", pid
+            "SELECT disabled, org_id, is_owner FROM principals WHERE id=$1", pid
         )
         disabled = bool(principal["disabled"]) if principal else True
+        org_id = principal["org_id"] if principal else None
+        is_owner = bool(principal["is_owner"]) if principal else False
 
         rows = await self._pool.fetch(
             """
@@ -254,6 +312,8 @@ class PgBindingRepo:
 
         return ResolvedPermissions(
             disabled=disabled,
+            org_id=org_id,
+            is_owner=is_owner,
             global_=frozenset(global_perms),
             buckets={k: frozenset(v) for k, v in bucket_perms.items()},
         )

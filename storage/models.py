@@ -7,6 +7,7 @@ UploadStatus = Literal["PENDING", "COMPLETING", "COMPLETED", "ABORTED", "EXPIRED
 
 
 class Bucket(BaseModel):
+    org: str
     name: str
     owner_id: str
     created_at: datetime
@@ -15,6 +16,7 @@ class Bucket(BaseModel):
 
 class ObjectMeta(BaseModel):
     id: str
+    org: str
     bucket: str
     key: str
     size_bytes: int
@@ -34,6 +36,7 @@ class Chunk(BaseModel):
 
 class UploadSession(BaseModel):
     id: str
+    org: str
     bucket: str
     key: str
     principal_id: str

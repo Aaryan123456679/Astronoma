@@ -1,4 +1,5 @@
 import redis.asyncio as redis
+from pydantic import ValidationError
 
 from iam.models import ResolvedPermissions
 
@@ -17,7 +18,13 @@ class RedisIamCache:
         raw = await self._r.get(_key(pid))
         if raw is None:
             return None
-        return ResolvedPermissions.model_validate_json(raw)
+        try:
+            return ResolvedPermissions.model_validate_json(raw)
+        except ValidationError:
+            # Stale cache entry from a previous ResolvedPermissions shape
+            # (e.g. a schema version bump) — treat as a miss rather than
+            # crashing the request; the caller resolves fresh and re-caches.
+            return None
 
     async def set(self, pid: str, perms: ResolvedPermissions) -> None:
         await self._r.set(_key(pid), perms.model_dump_json(), ex=_TTL_S)

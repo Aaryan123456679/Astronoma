@@ -11,6 +11,7 @@ from iam.crypto import ApiKeySecretCrypto
 from iam.repo_pg import (
     PgBindingRepo,
     PgKeyRepo,
+    PgOrgRepo,
     PgPrincipalRepo,
     PgRoleRepo,
     PgTokenStore,
@@ -36,6 +37,7 @@ async def iam(pg_pool, redis_client):
     keys = PgKeyRepo(pg_pool)
     roles = PgRoleRepo(pg_pool)
     bindings = PgBindingRepo(pg_pool)
+    orgs = PgOrgRepo(pg_pool)
     tokens = PgTokenStore(pg_pool, ttl_s=settings.refresh_ttl_s)
     cache = RedisIamCache(redis_client)
     hasher = PasswordHasher(
@@ -46,13 +48,14 @@ async def iam(pg_pool, redis_client):
     key_crypto = ApiKeySecretCrypto(settings.api_key_enc_secret)
 
     auth_service = AuthService(
-        principals=principals, keys=keys, bindings=bindings, tokens=tokens, cache=cache,
-        hasher=hasher, cpu_pool=CPU_POOL, key_crypto=key_crypto,
+        principals=principals, keys=keys, bindings=bindings, orgs=orgs, tokens=tokens,
+        cache=cache, hasher=hasher, cpu_pool=CPU_POOL, key_crypto=key_crypto,
         jwt_secret=settings.jwt_secret, jwt_access_ttl_s=settings.jwt_access_ttl_s,
         clock=SYSTEM_CLOCK,
     )
     iam_service = IamService(
-        principals=principals, roles=roles, bindings=bindings, cache=cache, clock=SYSTEM_CLOCK
+        principals=principals, roles=roles, bindings=bindings, orgs=orgs,
+        cache=cache, clock=SYSTEM_CLOCK,
     )
     return auth_service, iam_service
 

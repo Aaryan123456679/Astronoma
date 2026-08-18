@@ -8,6 +8,7 @@ class CreateBucketReq(BaseModel):
 
 
 class BucketOut(BaseModel):
+    org: str
     name: str
     owner_id: str
     created_at: datetime
@@ -16,6 +17,7 @@ class BucketOut(BaseModel):
 
 class ObjectOut(BaseModel):
     id: str
+    org: str
     bucket: str
     key: str
     size_bytes: int

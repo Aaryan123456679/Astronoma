@@ -2,11 +2,20 @@
 
 **Status:** Approved for build · **Owner:** Aaryan Mahajan · **Date:** 2026-08
 
-Astronoma is a single-node personal cloud platform providing S3-style resumable
-object storage, GCP-style IAM with user-composable custom roles, token-bucket
-rate limiting, write-behind caching, and streaming local AI inference. It runs
-entirely on one laptop (Intel i7-5600U, 2C/4T, 8 GB RAM, 512 GB SSD) and is
-reachable exclusively over a Tailscale private network.
+Astronoma is a single-node, multi-tenant personal cloud platform providing
+S3-style resumable object storage, GCP-style IAM with user-composable custom
+roles, token-bucket rate limiting, write-behind caching, and streaming local
+AI inference. It runs entirely on one laptop (Intel i7-5600U, 2C/4T, 8 GB RAM,
+512 GB SSD) and is reachable exclusively over a Tailscale private network.
+
+One instance hosts many **organizations**, each with its own bucket
+namespace, principals, and custom roles. Org creation and principal creation
+are both admin-controlled — there is no public signup. An instance-wide
+**owner** tier, controlled by whoever runs the box, sits above every org and
+can act on or disable anything across all of them; it is a fixed capability
+bit (`principals.is_owner`), not a delegable role. Every storage and IAM
+route carries an explicit org segment: `/orgs/{org}/storage/...`,
+`/orgs/{org}/iam/...`.
 
 ---
 
@@ -19,7 +28,8 @@ reachable exclusively over a Tailscale private network.
   interruption.
 - **G2** — Full authentication and authorization system modeled on GCP IAM:
   principals, a fixed permission catalog, user-defined custom roles, and scoped
-  bindings.
+  bindings — multi-tenant, with org-scoped principals/roles and an
+  instance-wide owner tier above all orgs.
 - **G3** — Per-principal token-bucket rate limiting with correct, retryable HTTP
   semantics.
 - **G4** — Write-behind caching through Redis with a bounded (~4 s) durability
@@ -49,9 +59,10 @@ reachable exclusively over a Tailscale private network.
  Any dev ─┘  (WireGuard)│  [FastAPI Gateway — single async process]                                │
                         │   middleware: RequestID → Auth → RateLimit → Router                      │
                         │        │                                                                 │
-                        │   ├─ IAM module      /iam/*      (write-THROUGH)                         │
-                        │   ├─ Storage module  /storage/*  (write-BEHIND)                          │
-                        │   └─ AI module       /ai/*       (SSE proxy)                             │
+                        │   ├─ Orgs router     /orgs, /orgs/{org}  (owner-only lifecycle)           │
+                        │   ├─ IAM module      /iam/auth/* (public) · /orgs/{org}/iam/*  (write-THROUGH)│
+                        │   ├─ Storage module  /orgs/{org}/storage/*  (write-BEHIND)                 │
+                        │   └─ AI module       /orgs/{org}/ai/*       (SSE proxy)                    │
                         │        │                                                                 │
                         │   [Redis 7]      wb:stream · rl:* buckets · sessions · iamcache          │
                         │   [Postgres 16]  system of record                                        │
@@ -71,8 +82,10 @@ dependency-inverted interfaces, not processes.
 
 ### 3.1 Functional (abridged — full API in §8)
 
-- **FR1** — Signup/login; signup returns the principal plus its first named API
-  keypair (secret shown once).
+- **FR1** — Admin-controlled principal creation (no public signup): an owner
+  or an org's admin creates a principal directly inside a specific org,
+  receiving the principal plus its first named API keypair (secret shown
+  once). A one-time CLI bootstraps the very first owner principal.
 - **FR2** — Multiple named API keys per principal: create, list, revoke.
 - **FR3** — Custom roles composed from the permission catalog; bindings at global
   or bucket scope.
@@ -117,11 +130,29 @@ dependency-inverted interfaces, not processes.
 ### 4.1 Entities
 
 ```
+Organization (slug, disabled) ── scopes ──► Principal, Role (custom), Bucket
 Principal (user | service_account) ── owns ──► ApiKey (named, multiple)
+  Principal.org_id: str | null    -- null only for owners
+  Principal.is_owner: bool        -- instance-wide, not delegable, not scoped to any org
 Principal ── RoleBinding {scope: global | bucket} ──► Role ── RolePermissions ──► Permission (catalog)
-Bucket ── contains ──► Object ── manifest ──► Chunk (sha256, refcounted)
-UploadSession (live in Redis; audit row in PG)
+  Role.org_id: str | null         -- null for the 3 shared system roles (viewer/editor/admin),
+                                   -- set for org-scoped custom roles; role *names* are unique
+                                   -- per org, not globally (two orgs may each define "auditor")
+Bucket (org_id, name) ── contains ──► Object (org_id, bucket, key) ── manifest ──► Chunk (sha256, refcounted)
+  -- Chunk is deliberately org-agnostic: content addressing dedupes identical
+  -- bytes across orgs, same as it does across buckets within one org.
+UploadSession (live in Redis, carries org; audit row in PG)
 ```
+
+The org boundary is orthogonal to the existing permission model rather than
+woven into it: a principal belongs to at most one org (`org_id`), and an
+org-membership gate — `perms.org_id == URL's {org}` or `perms.is_owner` —
+runs *before* the existing global/bucket permission check on every request
+(§6.1, `app/deps.py`). `ResolvedPermissions.allows()` itself only gained one
+short-circuit (`is_owner` → always `True`); its global/bucket resolution
+logic is otherwise unchanged from the single-tenant design, since a regular
+principal's "global" scope already means "global within my own org" once the
+membership gate has run.
 
 ### 4.2 Upload session state machine
 
@@ -159,27 +190,28 @@ Issue → (use ⇒ rotate: old marked revoked, `rotated_from` links chain) → e
 ### 5.1 Authenticated request (happy path)
 
 ```
-Client → GET /storage/buckets            Authorization: Bearer <jwt>
+Client → GET /orgs/acme/storage/buckets  Authorization: Bearer <jwt>
   [RequestID] attach ULID
   [Auth]      verify JWT sig+exp → principal_id
               iamcache hit? → permission set        (miss → PG: bindings ⋈ roles ⋈ perms → cache, TTL 300s)
   [RateLimit] EVALSHA token_bucket(rl:{pid}) → allowed, tokens--
-  [Router]    handler checks storage.buckets.list ∈ perms (scope: global)
+  [Router]    org gate: perms.org_id == "acme" or perms.is_owner    (else 403, before the perm check)
+              handler checks storage.buckets.list ∈ perms (scope: global)
               Redis read-cache hit? else PG → respond 200 + X-Request-Id
 ```
 
 ### 5.2 Resumable upload with client crash
 
 ```
-POST /storage/uploads {bucket, key, size: 2.1GB, chunk_size: 8MB}
+POST /orgs/acme/storage/uploads {bucket, key, size: 2.1GB, chunk_size: 8MB}
  → 201 {upload_id, parts_total: 263, expires_at}
-PUT /storage/uploads/{id}/parts/1..97       (each: sha256 header verified,
+PUT /orgs/acme/storage/uploads/{id}/parts/1..97   (each: sha256 header verified,
                                              chunk written tmp→rename, manifest bit set)
  ✂ client crashes / network drops
-GET /storage/uploads/{id}
+GET /orgs/acme/storage/uploads/{id}
  → 200 {status: PENDING, parts_received: [1..97], parts_missing: [98..263]}
 PUT parts 98..263                            (re-sending 97 ⇒ 200 idempotent no-op: same sha)
-POST /storage/uploads/{id}/complete
+POST /orgs/acme/storage/uploads/{id}/complete
  → server: all parts present? Σsize == declared? whole-object sha matches?
  → PG tx: chunks refcount+= · INSERT object · session→COMPLETED (audit)
  → 201 {object}
@@ -201,7 +233,7 @@ failure: PG down ⇒ stream grows; /readyz flips at lag > 5 000 msgs or oldest >
 ### 5.4 IAM mutation (write-through, the exemption)
 
 ```
-POST /iam/keys/{id}/revoke
+POST /orgs/acme/iam/keys/{id}/revoke
  → PG UPDATE (commit) → DEL iamcache:{pid} → XADD audit → 200
 No async path: security state is never stale beyond one in-flight request.
 ```
@@ -226,6 +258,9 @@ POST /ai/generate {prompt, model: "smart"}      (1 token charged at admission)
 |---|---|
 | Internet attacker | Out of reach: no public bind; Tailscale WireGuard is the perimeter |
 | Device on tailnet compromised | In scope: full authn/authz still enforced per request — tailnet membership grants network reachability, never identity |
+| Cross-org access (principal in org A reaches org B's resources) | Org-membership gate runs before the permission check on every `/orgs/{org}/...` route; denied with the same `PERMISSION_DENIED`/`NOT_FOUND` a same-org caller with insufficient permissions would get, so the response shape doesn't leak which case applied. Service-layer methods additionally re-verify that any resource id referenced (bucket, principal, role, binding — which may arrive via request body or an opaque id, not just the URL) actually belongs to the claimed org, catching cross-org id-guessing that a URL-level gate alone would miss |
+| Public signup / self-serve org creation | Not present by design: principal creation requires an existing owner or org-admin caller; org creation is owner-only. There is no unauthenticated path to obtaining a principal |
+| Owner credential compromise | Full blast radius — owner bypasses every permission check across every org. Mitigated only by bootstrap being CLI-only (never exposed over HTTP) and by owner status being non-delegable (no route can grant `is_owner`) |
 | Stolen JWT | 30 min blast radius; logout revokes refresh chain |
 | Stolen refresh token | Rotation + reuse-detection revokes chain |
 | Stolen API secret | Named-key revocation, write-through instant |
@@ -264,6 +299,9 @@ default/empty secrets.
 | DB | Postgres 16 | SQLite | Real constraints/tx semantics under concurrent flusher + API writers; Alembic story |
 | AI serving | Ollama | llama.cpp direct / vLLM | vLLM needs GPU; Ollama gives model mgmt + HTTP streaming for free |
 | Auth tokens | JWT + refresh rotation | Server-side sessions | Stateless access verification keeps hot path Redis-free except cache |
+| Multi-tenancy boundary | Org gate layered before the existing permission check (orthogonal) | Fold org into every permission/scope check | Regular principals belong to exactly one org, so "global" scope already means "global within my org" once membership is verified upstream — avoids rewriting `ResolvedPermissions.allows()`'s core semantics |
+| Principal/org onboarding | Admin/owner-controlled creation only | Public self-serve signup | Matches "single host I control" threat model; removes an entire unauthenticated attack surface for a personal instance |
+| Chunk store scope | Org-agnostic (dedupe across orgs) | Per-org chunk namespace | Content addressing already makes cross-tenant dedupe safe (same bytes, same hash); a per-org namespace would only cost disk with no security benefit at this scale |
 
 ---
 
@@ -272,29 +310,38 @@ default/empty secrets.
 Base: `http://100.x.y.z:8000` · All non-2xx:
 `{"error":{"code","message","request_id","retry_after?"}}`
 
+Condensed table below; [`docs/endpoints.md`](endpoints.md) has the full
+per-endpoint reference (request/response schemas, who's allowed to call
+each route, and why each one exists).
+
 | Method & Path | Permission | Notes |
 |---|---|---|
-| POST /iam/auth/signup | — | → principal + first keypair (secret once) + viewer binding |
-| POST /iam/auth/login · /refresh · /logout | — | JWT 30 m; refresh 30 d rotating; logout revokes chain |
-| GET /iam/principals · GET/PATCH /iam/principals/{id} | iam.principals.read / manage | disable/enable |
-| POST /iam/keys · GET /iam/keys · POST /iam/keys/{id}/revoke | iam.keys.manage | named; multiple |
-| GET /iam/permissions | iam.roles.read | fixed catalog |
-| POST/GET/PATCH/DELETE /iam/roles[...] | iam.roles.manage (read for GET) | custom roles; system roles immutable |
-| POST /iam/bindings · GET /iam/bindings · DELETE /iam/bindings/{id} | iam.bindings.manage | scope global \| bucket |
-| POST /storage/buckets · GET /storage/buckets · DELETE /storage/buckets/{name} | storage.buckets.create/list/delete | delete requires empty |
-| PUT /storage/buckets/{b}/objects/{key} | storage.objects.write | simple path ≤ 8 MB |
-| GET /storage/buckets/{b}/objects/{key} | storage.objects.get | streamed from chunks |
-| DELETE /storage/buckets/{b}/objects/{key} | storage.objects.delete | refcount-- via wb |
-| GET /storage/buckets/{b}/objects?prefix&cursor&limit | storage.objects.list | keyset pagination |
-| POST /storage/uploads | storage.uploads.create | body: bucket, key, size, content_type |
-| PUT /storage/uploads/{id}/parts/{n} | storage.uploads.create | `X-Part-Sha256`; idempotent |
-| GET /storage/uploads/{id} | storage.uploads.create | manifest: received/missing |
-| POST /storage/uploads/{id}/complete · /abort | storage.uploads.create | atomic; one-shot |
-| POST /ai/generate | ai.generate | SSE; {prompt, model: fast\|smart, options?} |
-| GET /ai/models | ai.models.read | availability + mapping |
+| POST /orgs · GET /orgs · PATCH /orgs/{org} | owner-only (`require_owner`, not the permission catalog) | create/list/disable orgs; not delegable |
+| POST /iam/auth/login · /refresh · /logout | — | unscoped, public; JWT 30 m; refresh 30 d rotating; logout revokes chain |
+| POST /orgs/{org}/iam/principals | iam.principals.create | owner or org-admin only — replaces public signup; → principal + first keypair (secret once) + viewer binding |
+| GET /orgs/{org}/iam/principals · GET/PATCH /orgs/{org}/iam/principals/{id} | iam.principals.read / manage | disable/enable; org-filtered |
+| POST /orgs/{org}/iam/keys · GET /orgs/{org}/iam/keys · POST /orgs/{org}/iam/keys/{id}/revoke | iam.keys.manage | named; multiple |
+| GET /orgs/{org}/iam/permissions | iam.roles.read | fixed catalog, exposed per-org for symmetry |
+| POST/GET/PATCH/DELETE /orgs/{org}/iam/roles[...] | iam.roles.manage (read for GET) | custom roles scoped to this org; the 3 system roles are shared and read-only |
+| POST /orgs/{org}/iam/bindings · GET /orgs/{org}/iam/bindings · DELETE /orgs/{org}/iam/bindings/{id} | iam.bindings.manage | scope global \| bucket; bucket-scoped bindings must target a bucket in this org |
+| POST /orgs/{org}/storage/buckets · GET /orgs/{org}/storage/buckets · DELETE /orgs/{org}/storage/buckets/{name} | storage.buckets.create/list/delete | delete requires empty |
+| PUT /orgs/{org}/storage/buckets/{b}/objects/{key} | storage.objects.write | simple path ≤ 8 MB |
+| GET /orgs/{org}/storage/buckets/{b}/objects/{key} | storage.objects.get | streamed from chunks (chunk store itself stays org-agnostic) |
+| DELETE /orgs/{org}/storage/buckets/{b}/objects/{key} | storage.objects.delete | refcount-- via wb |
+| GET /orgs/{org}/storage/buckets/{b}/objects?prefix&cursor&limit | storage.objects.list | keyset pagination |
+| POST /orgs/{org}/storage/uploads | storage.uploads.create | body: bucket, key, size, content_type |
+| PUT /orgs/{org}/storage/uploads/{id}/parts/{n} | storage.uploads.create | `X-Part-Sha256`; idempotent |
+| GET /orgs/{org}/storage/uploads/{id} | storage.uploads.create | manifest: received/missing; 404 (not 403) if the session belongs to a different org |
+| POST /orgs/{org}/storage/uploads/{id}/complete · /abort | storage.uploads.create | atomic; one-shot |
+| POST /orgs/{org}/ai/generate | ai.generate | SSE; {prompt, model: fast\|smart, options?} |
+| GET /orgs/{org}/ai/models | ai.models.read | availability + mapping |
 | GET /healthz | — | process liveness |
 | GET /readyz | — | PG+Redis reachable ∧ wb drained ∧ lag < threshold |
 | GET /docs · /openapi.json | — | FastAPI auto |
+
+**Bootstrap:** the very first owner principal is created out-of-band by a CLI
+(`python -m app.bootstrap_owner`, never reachable over HTTP) — there is no
+API path to mint the first credential in a fresh deployment.
 
 **Error codes:** `UNAUTHENTICATED` 401 · `PERMISSION_DENIED` 403 · `NOT_FOUND`
 404 · `CONFLICT` 409 · `PAYLOAD_TOO_LARGE` 413 · `CHECKSUM_MISMATCH` 422 ·
@@ -367,7 +414,7 @@ Writes and part uploads check cached `statvfs` (10 s TTL): usage > 80 % ⇒ 507
 | Layer | Coverage |
 |---|---|
 | Unit | token-bucket math (property-based), HMAC string-to-sign vectors, permission-union resolution, manifest verification |
-| Integration (pytest + testcontainers) | signup→login→refresh rotation→reuse-detection; role CRUD + binding scope; write-behind convergence; part idempotency |
+| Integration (pytest + testcontainers) | owner bootstrap→org creation→principal creation→login→refresh rotation→reuse-detection; cross-org isolation + owner bypass; role CRUD + org-scoped binding; write-behind convergence; part idempotency |
 | E2E (flagship) | 2 GB upload; `docker kill` gateway mid-part; restart; resume; complete; byte-compare download. `kill -9` Redis after ACK, assert loss ≤ 4 s and never a corrupt object |
 | Failure injection | PG down during flush; Ollama down (503 + Retry-After); disk-full (tmpfs) |
 | Load (locust, LAN) | NFR1/NFR3/NFR5; rate-limiter burst correctness (exactly 5 immediate, 6th 429) |

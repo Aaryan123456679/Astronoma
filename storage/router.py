@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Request
 from starlette.responses import StreamingResponse
 
 from app.deps import check_permission, get_container, get_perms, get_principal_id, require_perm
+from core.errors import Conflict, NotFound
 from iam.models import ResolvedPermissions
 from storage.models import ObjectMeta
 from storage.schemas import (
@@ -15,18 +16,19 @@ from storage.schemas import (
     UploadManifestOut,
 )
 
-router = APIRouter(prefix="/storage", tags=["storage"])
+router = APIRouter(prefix="/orgs/{org}/storage", tags=["storage"])
 
 
 def _bucket_out(b) -> BucketOut:
     return BucketOut(
-        name=b.name, owner_id=b.owner_id, created_at=b.created_at, object_count=b.object_count
+        org=b.org, name=b.name, owner_id=b.owner_id,
+        created_at=b.created_at, object_count=b.object_count,
     )
 
 
 def _object_out(o: ObjectMeta) -> ObjectOut:
     return ObjectOut(
-        id=o.id, bucket=o.bucket, key=o.key, size_bytes=o.size_bytes,
+        id=o.id, org=o.org, bucket=o.bucket, key=o.key, size_bytes=o.size_bytes,
         content_type=o.content_type, whole_sha256=o.whole_sha256,
         created_at=o.created_at, updated_at=o.updated_at,
     )
@@ -39,12 +41,13 @@ def _object_out(o: ObjectMeta) -> ObjectOut:
     dependencies=[Depends(require_perm("storage.buckets.create"))],
 )
 async def create_bucket(
+    org: str,
     body: CreateBucketReq,
     request: Request,
     principal_id: str = Depends(get_principal_id),
 ):
     c = get_container(request)
-    bucket = await c.bucket_service.create_bucket(body.name, principal_id)
+    bucket = await c.bucket_service.create_bucket(org, body.name, principal_id)
     return _bucket_out(bucket)
 
 
@@ -52,18 +55,18 @@ async def create_bucket(
     "/buckets", response_model=list[BucketOut],
     dependencies=[Depends(require_perm("storage.buckets.list"))],
 )
-async def list_buckets(request: Request):
+async def list_buckets(org: str, request: Request):
     c = get_container(request)
-    return [_bucket_out(b) for b in await c.bucket_service.list_buckets()]
+    return [_bucket_out(b) for b in await c.bucket_service.list_buckets(org)]
 
 
 @router.delete(
     "/buckets/{bucket}", status_code=204,
     dependencies=[Depends(require_perm("storage.buckets.delete", bucket_path_param="bucket"))],
 )
-async def delete_bucket(bucket: str, request: Request):
+async def delete_bucket(org: str, bucket: str, request: Request):
     c = get_container(request)
-    await c.bucket_service.delete_bucket(bucket)
+    await c.bucket_service.delete_bucket(org, bucket)
 
 
 # ── objects ──────────────────────────────────────────────────────
@@ -72,10 +75,10 @@ async def delete_bucket(bucket: str, request: Request):
     "/buckets/{bucket}/objects/{key:path}", response_model=ObjectOut,
     dependencies=[Depends(require_perm("storage.objects.write", bucket_path_param="bucket"))],
 )
-async def put_object(bucket: str, key: str, request: Request):
+async def put_object(org: str, bucket: str, key: str, request: Request):
     c = get_container(request)
     content_type = request.headers.get("content-type", "application/octet-stream")
-    obj = await c.object_service.put_simple(bucket, key, content_type, request.stream())
+    obj = await c.object_service.put_simple(org, bucket, key, content_type, request.stream())
     return _object_out(obj)
 
 
@@ -83,9 +86,9 @@ async def put_object(bucket: str, key: str, request: Request):
     "/buckets/{bucket}/objects/{key:path}",
     dependencies=[Depends(require_perm("storage.objects.get", bucket_path_param="bucket"))],
 )
-async def get_object(bucket: str, key: str, request: Request):
+async def get_object(org: str, bucket: str, key: str, request: Request):
     c = get_container(request)
-    obj, stream = await c.object_service.get_object(bucket, key)
+    obj, stream = await c.object_service.get_object(org, bucket, key)
     return StreamingResponse(
         stream,
         media_type=obj.content_type,
@@ -100,9 +103,9 @@ async def get_object(bucket: str, key: str, request: Request):
     "/buckets/{bucket}/objects/{key:path}", status_code=204,
     dependencies=[Depends(require_perm("storage.objects.delete", bucket_path_param="bucket"))],
 )
-async def delete_object(bucket: str, key: str, request: Request):
+async def delete_object(org: str, bucket: str, key: str, request: Request):
     c = get_container(request)
-    await c.object_service.delete_object(bucket, key)
+    await c.object_service.delete_object(org, bucket, key)
 
 
 @router.get(
@@ -110,12 +113,17 @@ async def delete_object(bucket: str, key: str, request: Request):
     dependencies=[Depends(require_perm("storage.objects.list", bucket_path_param="bucket"))],
 )
 async def list_objects(
-    bucket: str, request: Request, prefix: str = "", cursor: str | None = None, limit: int = 100
+    org: str,
+    bucket: str,
+    request: Request,
+    prefix: str = "",
+    cursor: str | None = None,
+    limit: int = 100,
 ):
     c = get_container(request)
     limit = max(1, min(limit, 1000))
     objects, next_cursor = await c.object_service.list_objects(
-        bucket, prefix=prefix, cursor=cursor, limit=limit
+        org, bucket, prefix=prefix, cursor=cursor, limit=limit
     )
     return ObjectListOut(objects=[_object_out(o) for o in objects], next_cursor=next_cursor)
 
@@ -124,6 +132,7 @@ async def list_objects(
 
 @router.post("/uploads", response_model=UploadCreated, status_code=201)
 async def create_upload(
+    org: str,
     body: CreateUploadReq,
     request: Request,
     principal_id: str = Depends(get_principal_id),
@@ -131,10 +140,10 @@ async def create_upload(
 ):
     # Bucket comes from the body, not the path, so require_perm's path-param
     # scoping can't apply here — check explicitly once we've parsed it.
-    check_permission(perms, "storage.uploads.create", bucket=body.bucket)
+    check_permission(perms, "storage.uploads.create", org=org, bucket=body.bucket)
     c = get_container(request)
     session = await c.upload_service.create_upload(
-        bucket=body.bucket, key=body.key, size=body.size,
+        org=org, bucket=body.bucket, key=body.key, size=body.size,
         content_type=body.content_type, chunk_size=body.chunk_size, principal_id=principal_id,
     )
     manifest = await c.upload_service.get_manifest(session.id)
@@ -145,26 +154,30 @@ async def create_upload(
 
 
 async def _check_session_scope(
-    request: Request, upload_id: str, perms: ResolvedPermissions
+    request: Request, org: str, upload_id: str, perms: ResolvedPermissions
 ) -> None:
     c = get_container(request)
-    bucket = await c.upload_service.peek_bucket(upload_id)
-    check_permission(perms, "storage.uploads.create", bucket=bucket)
+    session_org, bucket = await c.upload_service.peek_org_bucket(upload_id)
+    if session_org != org:
+        # Treat a real session belonging to a different org as absent from
+        # this org's perspective, rather than leaking that the upload_id
+        # exists elsewhere.
+        raise NotFound(f"upload session {upload_id!r} not found or expired")
+    check_permission(perms, "storage.uploads.create", org=org, bucket=bucket)
 
 
 @router.put("/uploads/{upload_id}/parts/{part_n}", response_model=PartAccepted)
 async def put_part(
+    org: str,
     upload_id: str,
     part_n: int,
     request: Request,
     perms: ResolvedPermissions = Depends(get_perms),
 ):
-    await _check_session_scope(request, upload_id, perms)
+    await _check_session_scope(request, org, upload_id, perms)
     c = get_container(request)
     expected_sha = request.headers.get("x-part-sha256")
     if not expected_sha:
-        from core.errors import Conflict
-
         raise Conflict("missing X-Part-Sha256 header")
     status = await c.upload_service.put_part(upload_id, part_n, expected_sha, request.stream())
     return PartAccepted(status=status)
@@ -172,9 +185,9 @@ async def put_part(
 
 @router.get("/uploads/{upload_id}", response_model=UploadManifestOut)
 async def get_upload_manifest(
-    upload_id: str, request: Request, perms: ResolvedPermissions = Depends(get_perms)
+    org: str, upload_id: str, request: Request, perms: ResolvedPermissions = Depends(get_perms)
 ):
-    await _check_session_scope(request, upload_id, perms)
+    await _check_session_scope(request, org, upload_id, perms)
     c = get_container(request)
     m = await c.upload_service.get_manifest(upload_id)
     return UploadManifestOut(
@@ -185,9 +198,9 @@ async def get_upload_manifest(
 
 @router.post("/uploads/{upload_id}/complete", response_model=ObjectOut)
 async def complete_upload(
-    upload_id: str, request: Request, perms: ResolvedPermissions = Depends(get_perms)
+    org: str, upload_id: str, request: Request, perms: ResolvedPermissions = Depends(get_perms)
 ):
-    await _check_session_scope(request, upload_id, perms)
+    await _check_session_scope(request, org, upload_id, perms)
     c = get_container(request)
     obj = await c.upload_service.complete(upload_id)
     return _object_out(obj)
@@ -195,8 +208,8 @@ async def complete_upload(
 
 @router.post("/uploads/{upload_id}/abort", status_code=204)
 async def abort_upload(
-    upload_id: str, request: Request, perms: ResolvedPermissions = Depends(get_perms)
+    org: str, upload_id: str, request: Request, perms: ResolvedPermissions = Depends(get_perms)
 ):
-    await _check_session_scope(request, upload_id, perms)
+    await _check_session_scope(request, org, upload_id, perms)
     c = get_container(request)
     await c.upload_service.abort(upload_id)

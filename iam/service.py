@@ -1,3 +1,5 @@
+import re
+
 import jwt
 from argon2 import PasswordHasher
 
@@ -7,11 +9,20 @@ from core.hashing import constant_time_eq, hmac_sha256_hex, random_secret, verif
 from core.ids import ulid_new
 from core.threadpool import BoundedCpuPool
 from iam.crypto import ApiKeySecretCrypto
-from iam.models import ApiKey, Binding, Principal, ResolvedPermissions, Role
+from iam.models import ApiKey, Binding, Organization, Principal, ResolvedPermissions, Role
 from iam.permissions import PERMISSION_CATALOG, PERMISSION_NAMES, SYSTEM_ROLE_VIEWER
-from iam.ports import BindingRepo, IamCachePort, KeyRepo, PrincipalRepo, RoleRepo, TokenStore
+from iam.ports import (
+    BindingRepo,
+    IamCachePort,
+    KeyRepo,
+    OrgRepo,
+    PrincipalRepo,
+    RoleRepo,
+    TokenStore,
+)
 
 _JWT_ALG = "HS256"
+_ORG_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 
 
 class AuthService:
@@ -21,6 +32,7 @@ class AuthService:
         principals: PrincipalRepo,
         keys: KeyRepo,
         bindings: BindingRepo,
+        orgs: OrgRepo,
         tokens: TokenStore,
         cache: IamCachePort,
         hasher: PasswordHasher,
@@ -33,6 +45,7 @@ class AuthService:
         self._principals = principals
         self._keys = keys
         self._bindings = bindings
+        self._orgs = orgs
         self._tokens = tokens
         self._cache = cache
         self._hasher = hasher
@@ -46,10 +59,46 @@ class AuthService:
         # synchronously on the event loop per request.
         self._dummy_hash = hasher.hash("dummy-password-for-timing-safety")
 
-    # ── signup / login ──────────────────────────────────────────
+    # ── principal creation (no public signup — admin/owner only) ───
 
-    async def signup(
+    async def create_principal_in_org(
+        self,
+        *,
+        org_id: str,
+        email: str,
+        password: str,
+        display_name: str,
+        key_name: str = "default",
+    ) -> tuple[Principal, ApiKey, str]:
+        org = await self._orgs.get(org_id)
+        if org is None:
+            raise NotFound(f"org {org_id!r} not found")
+        if org.disabled:
+            raise Conflict(f"org {org_id!r} is disabled")
+
+        return await self._create_principal(
+            org_id=org_id, is_owner=False, email=email, password=password,
+            display_name=display_name, key_name=key_name,
+        )
+
+    async def create_owner_principal(
         self, *, email: str, password: str, display_name: str, key_name: str = "default"
+    ) -> tuple[Principal, ApiKey, str]:
+        """Bootstrap-only (see app/bootstrap_owner.py) — not reachable over HTTP."""
+        return await self._create_principal(
+            org_id=None, is_owner=True, email=email, password=password,
+            display_name=display_name, key_name=key_name,
+        )
+
+    async def _create_principal(
+        self,
+        *,
+        org_id: str | None,
+        is_owner: bool,
+        email: str,
+        password: str,
+        display_name: str,
+        key_name: str,
     ) -> tuple[Principal, ApiKey, str]:
         existing = await self._principals.get_by_email(email)
         if existing is not None:
@@ -63,24 +112,31 @@ class AuthService:
             display_name=display_name,
             password_hash=password_hash,
             disabled=False,
+            org_id=org_id,
+            is_owner=is_owner,
             created_at=self._clock.now_utc(),
             updated_at=self._clock.now_utc(),
         )
         await self._principals.create(principal)
 
-        await self._bindings.create(
-            Binding(
-                id=ulid_new(),
-                principal_id=principal.id,
-                role_id=SYSTEM_ROLE_VIEWER,
-                scope_type="global",
-                scope_bucket=None,
-                created_at=self._clock.now_utc(),
+        if not is_owner:
+            # Owners bypass the permission catalog entirely (ResolvedPermissions
+            # .allows() short-circuits on is_owner) — no binding needed.
+            await self._bindings.create(
+                Binding(
+                    id=ulid_new(),
+                    principal_id=principal.id,
+                    role_id=SYSTEM_ROLE_VIEWER,
+                    scope_type="global",
+                    scope_bucket=None,
+                    created_at=self._clock.now_utc(),
+                )
             )
-        )
 
         api_key, secret = await self._create_key_internal(principal.id, key_name)
         return principal, api_key, secret
+
+    # ── login ──────────────────────────────────────────────────────
 
     async def login(self, *, email: str, password: str) -> tuple[str, str]:
         principal = await self._principals.get_by_email(email)
@@ -98,6 +154,10 @@ class AuthService:
             raise Unauthenticated("invalid email or password")
         if principal.disabled:
             raise Unauthenticated("account disabled")
+        if principal.org_id is not None:
+            org = await self._orgs.get(principal.org_id)
+            if org is None or org.disabled:
+                raise Unauthenticated("account's organization is disabled")
 
         access = self._issue_access_jwt(principal.id)
         refresh, _ = await self._tokens.issue(principal.id, chain_id=None)
@@ -140,7 +200,7 @@ class AuthService:
             claims = jwt.decode(token, self._jwt_secret, algorithms=[_JWT_ALG])
         except jwt.PyJWTError as e:
             raise Unauthenticated(f"invalid access token: {e}") from e
-        return claims["sub"]
+        return str(claims["sub"])
 
     # ── HMAC (API key) verification (used by auth middleware) ─────
 
@@ -203,9 +263,18 @@ class AuthService:
 
 
 class IamService:
-    """Roles, bindings, and principal management. Every mutation that changes
-    what a principal can do invalidates iamcache synchronously (write-through,
-    the HLD's one caching exemption)."""
+    """Orgs, roles, bindings, and principal management. Every mutation that
+    changes what a principal can do invalidates iamcache synchronously
+    (write-through, the HLD's one caching exemption).
+
+    Callers pass `caller_org_id`/`caller_is_owner` for any method that
+    operates on a resource by opaque id (role_id, binding_id, principal_id)
+    rather than through an org-scoped URL path — the URL-level org gate in
+    app/deps.py only checks that the *path's* org matches the caller, it
+    can't know whether e.g. a role_id embedded in the request body actually
+    belongs to that org. These checks are the defense-in-depth layer that
+    catches a caller from org A referencing org B's resource ids directly.
+    """
 
     def __init__(
         self,
@@ -213,51 +282,101 @@ class IamService:
         principals: PrincipalRepo,
         roles: RoleRepo,
         bindings: BindingRepo,
+        orgs: OrgRepo,
         cache: IamCachePort,
         clock: Clock,
     ) -> None:
         self._principals = principals
         self._roles = roles
         self._bindings = bindings
+        self._orgs = orgs
         self._cache = cache
         self._clock = clock
 
     def permission_catalog(self) -> dict[str, str]:
         return dict(PERMISSION_CATALOG)
 
+    def _check_org_access(
+        self, resource_org_id: str | None, caller_org_id: str, caller_is_owner: bool
+    ) -> None:
+        if caller_is_owner:
+            return
+        if resource_org_id != caller_org_id:
+            raise PermissionDenied("resource does not belong to your organization")
+
+    # ── organizations (owner-only; enforced by require_owner at the
+    #    router layer, not re-checked here) ────────────────────────
+
+    async def create_org(self, *, slug: str, display_name: str) -> Organization:
+        if not _ORG_SLUG_RE.match(slug):
+            raise Conflict(f"invalid org slug {slug!r}")
+        if await self._orgs.get(slug) is not None:
+            raise Conflict(f"org {slug!r} already exists")
+        org = Organization(
+            slug=slug, display_name=display_name, disabled=False,
+            created_at=self._clock.now_utc(), updated_at=self._clock.now_utc(),
+        )
+        await self._orgs.create(org)
+        return org
+
+    async def get_org(self, slug: str) -> Organization:
+        org = await self._orgs.get(slug)
+        if org is None:
+            raise NotFound(f"org {slug!r} not found")
+        return org
+
+    async def list_orgs(self) -> list[Organization]:
+        return await self._orgs.list_all()
+
+    async def set_org_disabled(self, slug: str, disabled: bool) -> None:
+        await self.get_org(slug)
+        await self._orgs.set_disabled(slug, disabled)
+        # Disabling an org doesn't retroactively invalidate already-cached
+        # permissions for its principals, but login() re-checks org.disabled
+        # every time, and iamcache's 300s TTL bounds the staleness window
+        # for principals with an already-active session — consistent with
+        # the write-behind-style bounded staleness used elsewhere.
+
     # ── principals ──────────────────────────────────────────────
 
-    async def get_principal(self, pid: str) -> Principal:
+    async def get_principal(
+        self, pid: str, *, caller_org_id: str, caller_is_owner: bool
+    ) -> Principal:
         p = await self._principals.get(pid)
         if p is None:
             raise NotFound(f"principal {pid!r} not found")
+        self._check_org_access(p.org_id, caller_org_id, caller_is_owner)
         return p
 
-    async def list_principals(self) -> list[Principal]:
-        return await self._principals.list_all()
+    async def list_principals(self, org_id: str) -> list[Principal]:
+        return await self._principals.list_by_org(org_id)
 
-    async def set_principal_disabled(self, pid: str, disabled: bool) -> None:
-        await self.get_principal(pid)
+    async def set_principal_disabled(
+        self, pid: str, disabled: bool, *, caller_org_id: str, caller_is_owner: bool
+    ) -> None:
+        await self.get_principal(pid, caller_org_id=caller_org_id, caller_is_owner=caller_is_owner)
         await self._principals.set_disabled(pid, disabled)
         await self._cache.invalidate(pid)
 
     # ── roles ───────────────────────────────────────────────────
 
     async def create_role(
-        self, *, name: str, description: str, permissions: set[str], created_by: str
+        self, *, org_id: str, name: str, description: str, permissions: set[str], created_by: str
     ) -> Role:
         unknown = permissions - PERMISSION_NAMES
         if unknown:
             raise Conflict(f"unknown permissions: {sorted(unknown)}")
-        existing = await self._roles.get_by_name(name)
-        if existing is not None:
-            raise Conflict(f"role {name!r} already exists")
+        if await self._roles.get_by_name(name, None) is not None:
+            raise Conflict(f"{name!r} is a reserved system role name")
+        if await self._roles.get_by_name(name, org_id) is not None:
+            raise Conflict(f"role {name!r} already exists in this org")
 
         role = Role(
             id=ulid_new(),
             name=name,
             description=description,
             is_system=False,
+            org_id=org_id,
             created_by=created_by,
             created_at=self._clock.now_utc(),
             updated_at=self._clock.now_utc(),
@@ -265,25 +384,33 @@ class IamService:
         await self._roles.create(role, permissions)
         return role
 
-    async def get_role(self, role_id: str) -> tuple[Role, set[str]]:
+    async def get_role(
+        self, role_id: str, *, caller_org_id: str, caller_is_owner: bool
+    ) -> tuple[Role, set[str]]:
         role = await self._roles.get(role_id)
         if role is None:
             raise NotFound(f"role {role_id!r} not found")
+        if not role.is_system:
+            self._check_org_access(role.org_id, caller_org_id, caller_is_owner)
         perms = await self._roles.get_permissions(role_id)
         return role, perms
 
-    async def list_roles(self) -> list[Role]:
-        return await self._roles.list_all()
+    async def list_roles(self, org_id: str) -> list[Role]:
+        return await self._roles.list_visible_to_org(org_id)
 
     async def update_role(
         self,
         role_id: str,
         *,
+        caller_org_id: str,
+        caller_is_owner: bool,
         name: str | None = None,
         description: str | None = None,
         permissions: set[str] | None = None,
     ) -> None:
-        role, _ = await self.get_role(role_id)
+        role, _ = await self.get_role(
+            role_id, caller_org_id=caller_org_id, caller_is_owner=caller_is_owner
+        )
         if role.is_system:
             raise PermissionDenied(f"system role {role.name!r} is immutable")
 
@@ -297,8 +424,12 @@ class IamService:
             bound = await self._roles.principals_bound_to(role_id)
             await self._cache.invalidate_many(bound)
 
-    async def delete_role(self, role_id: str) -> None:
-        role, _ = await self.get_role(role_id)
+    async def delete_role(
+        self, role_id: str, *, caller_org_id: str, caller_is_owner: bool
+    ) -> None:
+        role, _ = await self.get_role(
+            role_id, caller_org_id=caller_org_id, caller_is_owner=caller_is_owner
+        )
         if role.is_system:
             raise PermissionDenied(f"system role {role.name!r} is immutable")
         if await self._roles.is_bound(role_id):
@@ -314,9 +445,20 @@ class IamService:
         role_id: str,
         scope_type: str,
         scope_bucket: str | None,
+        caller_org_id: str,
+        caller_is_owner: bool,
     ) -> Binding:
-        await self.get_principal(principal_id)
-        await self.get_role(role_id)
+        await self.get_principal(
+            principal_id, caller_org_id=caller_org_id, caller_is_owner=caller_is_owner
+        )
+        await self.get_role(role_id, caller_org_id=caller_org_id, caller_is_owner=caller_is_owner)
+        # scope_bucket existence-within-org is enforced by the storage layer
+        # at read/write time (buckets are looked up (org, name)-scoped
+        # already); a binding referencing a bucket that doesn't exist yet
+        # (or in the wrong org) simply never matches anything, so no
+        # separate check is needed here beyond the principal/role org checks
+        # above — kept simple rather than adding a storage dependency to IAM.
+
         binding = Binding(
             id=ulid_new(),
             principal_id=principal_id,
@@ -329,12 +471,19 @@ class IamService:
         await self._cache.invalidate(principal_id)
         return binding
 
-    async def list_bindings(self) -> list[Binding]:
-        return await self._bindings.list_all()
+    async def list_bindings(self, org_id: str) -> list[Binding]:
+        return await self._bindings.list_by_org(org_id)
 
-    async def delete_binding(self, binding_id: str) -> None:
+    async def delete_binding(
+        self, binding_id: str, *, caller_org_id: str, caller_is_owner: bool
+    ) -> None:
         binding = await self._bindings.get(binding_id)
         if binding is None:
             raise NotFound(f"binding {binding_id!r} not found")
+        # Authorize via the bound principal's org (bindings have no org_id
+        # of their own by design — see plan).
+        await self.get_principal(
+            binding.principal_id, caller_org_id=caller_org_id, caller_is_owner=caller_is_owner
+        )
         await self._bindings.delete(binding_id)
         await self._cache.invalidate(binding.principal_id)

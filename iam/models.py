@@ -9,6 +9,14 @@ RefreshStatus = Literal["ACTIVE", "ROTATED", "REVOKED"]
 ScopeType = Literal["global", "bucket"]
 
 
+class Organization(BaseModel):
+    slug: str
+    display_name: str
+    disabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
 class Principal(BaseModel):
     id: str
     kind: PrincipalKind
@@ -16,6 +24,8 @@ class Principal(BaseModel):
     display_name: str
     password_hash: str | None
     disabled: bool
+    org_id: str | None
+    is_owner: bool
     created_at: datetime
     updated_at: datetime
 
@@ -36,6 +46,7 @@ class Role(BaseModel):
     name: str
     description: str
     is_system: bool
+    org_id: str | None
     created_by: str | None
     created_at: datetime
     updated_at: datetime
@@ -72,14 +83,18 @@ class RotateResult(BaseModel):
 class ResolvedPermissions(BaseModel):
     """Cached shape stored verbatim as JSON in iamcache:{principal_id}."""
 
-    v: int = 1
+    v: int = 2
     disabled: bool
+    org_id: str | None
+    is_owner: bool
     global_: frozenset[str]
     buckets: dict[str, frozenset[str]]
 
     def allows(self, need: str, *, bucket: str | None = None) -> bool:
         if self.disabled:
             return False
+        if self.is_owner:
+            return True
         if need in self.global_:
             return True
         return bool(bucket and need in self.buckets.get(bucket, frozenset()))

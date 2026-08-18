@@ -4,7 +4,24 @@ from typing import Literal
 from pydantic import BaseModel, EmailStr, Field
 
 
-class SignupReq(BaseModel):
+class OrgOut(BaseModel):
+    slug: str
+    display_name: str
+    disabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class CreateOrgReq(BaseModel):
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
+    display_name: str
+
+
+class PatchOrgReq(BaseModel):
+    disabled: bool
+
+
+class CreatePrincipalReq(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8)
     display_name: str
@@ -17,6 +34,8 @@ class PrincipalOut(BaseModel):
     email: str | None
     display_name: str
     disabled: bool
+    org_id: str | None
+    is_owner: bool
     created_at: datetime
     updated_at: datetime
 
@@ -27,7 +46,7 @@ class ApiKeyCreated(BaseModel):
     secret: str  # shown once
 
 
-class SignupResp(BaseModel):
+class PrincipalCreated(BaseModel):
     principal: PrincipalOut
     api_key: ApiKeyCreated
 
@@ -72,6 +91,7 @@ class RoleOut(BaseModel):
     name: str
     description: str
     is_system: bool
+    org_id: str | None
     permissions: list[str]
     created_at: datetime
     updated_at: datetime

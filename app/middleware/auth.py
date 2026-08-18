@@ -16,7 +16,6 @@ EXEMPT_EXACT = {
     "/docs",
     "/openapi.json",
     "/redoc",
-    "/iam/auth/signup",
     "/iam/auth/login",
     "/iam/auth/refresh",
     "/iam/auth/logout",

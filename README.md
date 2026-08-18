@@ -1,21 +1,32 @@
 # Astronoma
 
-A single-node personal cloud platform: S3-style resumable object storage,
-GCP-style IAM with user-composable custom roles, token-bucket rate limiting,
-write-behind caching, and streaming local AI inference — all on one machine,
-reachable only over Tailscale.
+A single-node, multi-tenant personal cloud platform: S3-style resumable
+object storage, GCP-style IAM with user-composable custom roles, token-bucket
+rate limiting, write-behind caching, and streaming local AI inference — all
+on one machine, reachable only over Tailscale.
+
+**Multi-tenancy model:** one instance hosts many **organizations**, each with
+its own bucket namespace, principals, and custom roles. Org creation and
+principal creation are both admin-controlled (no public signup) — an
+**owner** tier sits above every org, controlled by whoever runs the instance,
+and can act on or disable anything across all orgs. Every storage and IAM
+route is explicitly org-scoped in the URL: `/orgs/{org}/storage/...`,
+`/orgs/{org}/iam/...`.
 
 Full design docs: [`docs/HLD.md`](docs/HLD.md) (architecture, requirements,
-alternatives considered) and [`docs/LLD.md`](docs/LLD.md) (schema, algorithms,
-every Lua script, package-level implementation contract).
+alternatives considered), [`docs/LLD.md`](docs/LLD.md) (schema, algorithms,
+every Lua script, package-level implementation contract), and
+[`docs/endpoints.md`](docs/endpoints.md) (every API endpoint, what it's for,
+who can call it, request/response shapes).
 
 ## What's here
 
 | Capability | Where |
 |---|---|
-| Auth: signup/login, JWT + HMAC-signed API keys, refresh-token rotation with theft detection | [`iam/`](iam) |
-| Authorization: fixed permission catalog, custom roles, global/bucket-scoped bindings | [`iam/`](iam) |
-| Object storage: buckets, simple PUT/GET, content-addressed chunk store, GC | [`storage/`](storage) |
+| Multi-tenancy: organizations, an instance-wide owner tier, per-org isolation | [`iam/orgs_router.py`](iam/orgs_router.py), [`app/deps.py`](app/deps.py) |
+| Auth: admin-created principals (no public signup), JWT + HMAC-signed API keys, refresh-token rotation with theft detection | [`iam/`](iam) |
+| Authorization: fixed permission catalog, per-org custom roles, global/bucket-scoped bindings | [`iam/`](iam) |
+| Object storage: org-scoped buckets, simple PUT/GET, content-addressed chunk store, GC | [`storage/`](storage) |
 | Resumable multipart uploads: idempotent parts, crash/resume, one-shot complete/abort | [`storage/`](storage) |
 | Write-behind cache: Redis Streams → Postgres, crash recovery, exactly-once apply | [`writebehind/`](writebehind) |
 | Per-principal rate limiting: token bucket in Lua, atomic in Redis | [`app/middleware/ratelimit.py`](app/middleware/ratelimit.py) |
@@ -56,34 +67,62 @@ curl http://127.0.0.1:8000/healthz
 curl http://127.0.0.1:8000/readyz    # 200 once PG/Redis/write-behind are all healthy
 ```
 
+### Bootstrapping the owner
+
+There's no public signup — the very first thing a fresh deployment needs is
+an **owner** principal, created once via a CLI script (not reachable over
+HTTP), analogous to `docker compose exec gateway python -m app.bootstrap_owner`
+in a containerized deployment:
+
+```bash
+uv run python -m app.bootstrap_owner \
+  --email you@example.com --password 'correct-horse-battery' --display-name 'You'
+```
+
+Prints the owner's principal id and a first API key secret **shown once**.
+Everything else — creating orgs, creating principals inside them — flows
+through the API afterward, authenticated as this owner.
+
 ### First request
 
 ```bash
-curl -X POST http://127.0.0.1:8000/iam/auth/signup \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"you@example.com","password":"correct-horse-battery","display_name":"You"}'
-```
-
-The response includes your principal, a `viewer` role binding, and an API
-key secret **shown once**. Use the returned `access_token` (or sign
-requests with the API key per the HMAC scheme in `docs/LLD.md` §6) as a
-Bearer token on everything else:
-
-```bash
+# log in as the owner
 curl -X POST http://127.0.0.1:8000/iam/auth/login \
   -H 'Content-Type: application/json' \
   -d '{"email":"you@example.com","password":"correct-horse-battery"}'
+# -> {"access_token": ..., "refresh_token": ...}
 
-curl -X POST http://127.0.0.1:8000/storage/buckets \
+# create an org (owner-only)
+curl -X POST http://127.0.0.1:8000/orgs \
   -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"slug":"acme","display_name":"Acme"}'
+
+# create a principal inside it (owner or an org admin — no public signup)
+curl -X POST http://127.0.0.1:8000/orgs/acme/iam/principals \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"user@acme.com","password":"correct-horse-battery","display_name":"Acme User"}'
+# -> principal (starts as viewer within acme) + API key secret, shown once
+
+# that principal logs in and uses storage, scoped to its own org
+curl -X POST http://127.0.0.1:8000/iam/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"user@acme.com","password":"correct-horse-battery"}'
+
+curl -X POST http://127.0.0.1:8000/orgs/acme/storage/buckets \
+  -H "Authorization: Bearer $USER_ACCESS_TOKEN" \
   -H 'Content-Type: application/json' -d '{"name":"photos"}'
 
-curl -X PUT http://127.0.0.1:8000/storage/buckets/photos/objects/hello.txt \
-  -H "Authorization: Bearer $ACCESS_TOKEN" --data-binary 'hello astronoma'
+curl -X PUT http://127.0.0.1:8000/orgs/acme/storage/buckets/photos/objects/hello.txt \
+  -H "Authorization: Bearer $USER_ACCESS_TOKEN" --data-binary 'hello astronoma'
 
-curl http://127.0.0.1:8000/storage/buckets/photos/objects/hello.txt \
-  -H "Authorization: Bearer $ACCESS_TOKEN"
+curl http://127.0.0.1:8000/orgs/acme/storage/buckets/photos/objects/hello.txt \
+  -H "Authorization: Bearer $USER_ACCESS_TOKEN"
 ```
+
+A principal from a different org gets `403` on any of `acme`'s routes, even
+holding the exact same permission grants — org membership is checked before
+the permission itself. The owner can reach any org's routes.
 
 Interactive API docs are at `/docs` once the gateway is running.
 
@@ -132,15 +171,18 @@ make down             # stop the containerized stack
 make test
 ```
 
-Runs 49 tests: pure-Python unit tests (HMAC vectors, permission-union
-logic, ULIDs, AES-GCM roundtrips) plus integration tests that spin up real
-Postgres and Redis containers via `testcontainers` and exercise the actual
-service layer — signup→login→refresh-rotation-with-reuse-detection,
-bucket-scoped custom roles, the token bucket's burst/refill/concurrency
-properties, a full multipart upload with simulated crash + resume +
-byte-compared download, GC reclaiming only zero-refcount chunks, and a
-simulated flusher crash whose pending write-behind op is correctly
-reclaimed and applied exactly once on recovery.
+Runs 87 tests: pure-Python unit tests (HMAC vectors, permission-union
+logic, ULIDs, AES-GCM roundtrips, bind-guard/container-detection) plus
+integration tests that spin up real Postgres and Redis containers via
+`testcontainers` and exercise the actual service layer — owner
+bootstrap→org creation→admin-created-principal→login→refresh-rotation-
+with-reuse-detection, cross-org isolation and owner bypass across IAM and
+storage, bucket-scoped custom roles scoped per-org, the token bucket's
+burst/refill/concurrency properties, a full multipart upload with
+simulated crash + resume + byte-compared download, GC reclaiming only
+zero-refcount chunks, and a simulated flusher crash whose pending
+write-behind op is correctly reclaimed and applied exactly once on
+recovery.
 
 ## Configuration
 

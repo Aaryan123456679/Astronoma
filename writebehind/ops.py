@@ -10,6 +10,7 @@ class ObjectPutOp:
         manifest = [(sha, size) for sha, size in payload["manifest"]]
         await put_object_tx(
             con,
+            org=payload["org"],
             bucket=payload["bucket"],
             key=payload["key"],
             size_bytes=payload["size_bytes"],
@@ -28,7 +29,7 @@ class ObjectDeleteOp:
     name = "object_delete"
 
     async def apply(self, con: asyncpg.Connection, payload: dict) -> None:
-        await delete_object_tx(con, payload["bucket"], payload["key"])
+        await delete_object_tx(con, payload["org"], payload["bucket"], payload["key"])
 
 
 OP_REGISTRY: dict[str, object] = {op.name: op for op in [ObjectPutOp(), ObjectDeleteOp()]}

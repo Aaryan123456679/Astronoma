@@ -17,6 +17,8 @@ from app.middleware.request_id import RequestIdMiddleware
 from core.errors import AstronomaError
 from db.advisory import AdvisoryLock, advisory_lock
 from db.migrate import run_migrations
+from iam.orgs_router import router as orgs_router
+from iam.router import auth_router
 from iam.router import router as iam_router
 from iam.seed import seed_permissions_and_system_roles
 from observability.health import router as health_router
@@ -98,6 +100,8 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(health_router)
+    app.include_router(auth_router)
+    app.include_router(orgs_router)
     app.include_router(iam_router)
     app.include_router(storage_router)
     app.include_router(ai_router)

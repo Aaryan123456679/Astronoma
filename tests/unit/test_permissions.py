@@ -2,9 +2,12 @@ from iam.models import ResolvedPermissions
 from iam.permissions import PERMISSION_CATALOG, PERMISSION_NAMES, SYSTEM_ROLES
 
 
-def _perms(*, disabled=False, global_=(), buckets=None) -> ResolvedPermissions:
+def _perms(
+    *, disabled=False, org_id="acme", is_owner=False, global_=(), buckets=None
+) -> ResolvedPermissions:
     return ResolvedPermissions(
-        disabled=disabled, global_=frozenset(global_), buckets=buckets or {}
+        disabled=disabled, org_id=org_id, is_owner=is_owner,
+        global_=frozenset(global_), buckets=buckets or {},
     )
 
 
@@ -70,3 +73,16 @@ def test_viewer_role_has_no_write_permissions():
 
 def test_permission_catalog_names_consistent():
     assert set(PERMISSION_CATALOG) == PERMISSION_NAMES
+
+
+def test_owner_bypasses_everything_with_no_grants_at_all():
+    p = _perms(org_id=None, is_owner=True)
+    assert p.allows("storage.objects.write")
+    assert p.allows("storage.objects.write", bucket="any-bucket")
+    assert p.allows("iam.principals.manage")
+    assert p.allows("literally.anything")  # not even in the catalog
+
+
+def test_owner_still_denied_when_disabled():
+    p = _perms(org_id=None, is_owner=True, disabled=True)
+    assert not p.allows("storage.objects.write")
