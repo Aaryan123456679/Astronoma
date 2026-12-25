@@ -48,6 +48,7 @@ class Container:
     auth_service: AuthService
     iam_service: IamService
     rate_limiter: TokenBucketRateLimiter
+    public_rate_limiter: TokenBucketRateLimiter
 
     bucket_service: BucketService
     object_service: ObjectService
@@ -104,6 +105,12 @@ async def build_container(settings: Settings) -> Container:
         redis_client, capacity=settings.rl_capacity, refill_per_s=settings.rl_refill_per_s
     )
     await rate_limiter.load_script()
+    public_rate_limiter = TokenBucketRateLimiter(
+        redis_client,
+        capacity=settings.public_rl_capacity,
+        refill_per_s=settings.public_rl_refill_per_s,
+    )
+    await public_rate_limiter.load_script()
 
     buckets_repo = PgBucketRepo(pg_pool)
     objects_repo = PgObjectRepo(pg_pool)
@@ -155,6 +162,7 @@ async def build_container(settings: Settings) -> Container:
         auth_service=auth_service,
         iam_service=iam_service,
         rate_limiter=rate_limiter,
+        public_rate_limiter=public_rate_limiter,
         bucket_service=bucket_service,
         object_service=object_service,
         upload_service=upload_service,

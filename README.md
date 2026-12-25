@@ -208,6 +208,8 @@ list with defaults). A few worth knowing about:
     `ASTRONOMA_ENV=prod`.
 - `RL_CAPACITY` / `RL_REFILL` control the per-principal token bucket
   (default: burst of 5, refill 1/s).
+- `PUBLIC_BUCKETS` (default empty) lists buckets anyone may read at
+  `/public/<org>/<bucket>/<key>`, as `<org>/<bucket>`, comma-separated.
 - `DISK_WATERMARK` (default `0.80`) is the disk-usage ratio above which
   writes start returning `507 STORAGE_FULL`. On macOS/APFS, `statvfs`
   reports usage very differently from `df` because of purgeable/snapshot

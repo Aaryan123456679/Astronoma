@@ -177,6 +177,17 @@ below.
 
 ---
 
+## Public buckets — `storage/public_router.py` (anonymous, read-only)
+
+| Endpoint | Auth | Response | Purpose |
+|---|---|---|---|
+| `GET`/`HEAD /public/{org}/{bucket}/{key}` | none | `200` object bytes, `304`, `404`, `429` | Read an object from a bucket named in `PUBLIC_BUCKETS` (`<org>/<bucket>`, comma-separated, empty by default). Any other bucket answers the same `404` as a missing one. Listing and writing are never anonymous. Responses are cacheable for a year and allow any origin, so keys must never be reused for different content. All anonymous readers share one rate limit (`PUBLIC_RL_CAPACITY`, `PUBLIC_RL_REFILL_PER_S`). |
+
+`uv run python -m app.provision_uploader --org <org> --bucket <bucket>` creates the org and bucket if needed,
+and prints an API key that can write to that bucket only.
+
+---
+
 ## Multipart uploads — `storage/router.py` (org-scoped)
 
 Base: `/orgs/{org}/storage/uploads`. Session truth lives in Redis

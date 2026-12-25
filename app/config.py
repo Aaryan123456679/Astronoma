@@ -57,6 +57,13 @@ class Settings(BaseSettings):
     rl_capacity: int = 5
     rl_refill_per_s: float = 1.0
 
+    # Buckets anyone may read at /public/<org>/<bucket>/<key>, comma-separated
+    # as <org>/<bucket>. Empty (the default) means nothing is public.
+    public_buckets: str = ""
+    # Shared by all anonymous readers together.
+    public_rl_capacity: int = 120
+    public_rl_refill_per_s: float = 30.0
+
     wb_flush_interval_s: float = 2.0
     wb_flush_max_batch: int = 500
     wb_lag_msgs_threshold: int = 5000
@@ -75,6 +82,10 @@ class Settings(BaseSettings):
     cpu_threadpool_workers: int = 2
 
     chunk_store_root: str = "./data/chunks"
+
+    @property
+    def public_bucket_set(self) -> frozenset[str]:
+        return frozenset(b.strip() for b in self.public_buckets.split(",") if b.strip())
 
     @field_validator("jwt_secret", "api_key_enc_secret")
     @classmethod

@@ -22,6 +22,7 @@ from iam.router import auth_router
 from iam.router import router as iam_router
 from iam.seed import seed_permissions_and_system_roles
 from observability.health import router as health_router
+from storage.public_router import router as public_router
 from storage.router import router as storage_router
 from writebehind.recovery import replay_pending
 
@@ -104,6 +105,7 @@ def create_app() -> FastAPI:
     app.include_router(orgs_router)
     app.include_router(iam_router)
     app.include_router(storage_router)
+    app.include_router(public_router)
     app.include_router(ai_router)
 
     # Starlette applies middleware outer-to-inner in the REVERSE of

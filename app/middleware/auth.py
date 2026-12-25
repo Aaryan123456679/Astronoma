@@ -21,6 +21,11 @@ EXEMPT_EXACT = {
     "/iam/auth/logout",
 }
 
+# Anonymous reads. storage/public_router.py decides which buckets are open;
+# other methods still need a credential.
+PUBLIC_PREFIX = "/public/"
+PUBLIC_METHODS = {"GET", "HEAD"}
+
 _HMAC_RE = re.compile(
     r"^ASTRONOMA-HMAC-SHA256\s+Credential=(?P<cred>[^,]+),\s*Signature=(?P<sig>[0-9a-f]+)$"
 )
@@ -33,6 +38,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if request.url.path in EXEMPT_EXACT or request.method == "OPTIONS":
+            return await call_next(request)
+
+        if request.url.path.startswith(PUBLIC_PREFIX) and request.method in PUBLIC_METHODS:
             return await call_next(request)
 
         container = request.app.state.container
